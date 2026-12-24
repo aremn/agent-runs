@@ -102,7 +102,12 @@ class RunQueue:
                 tx.add(Event(run_id=run.id, type="tool_call", data=data))
 
     async def start_action(
-        self, claim: Claim, step: int, tool: str, arguments: dict[str, Any]
+        self,
+        claim: Claim,
+        step: int,
+        tool: str,
+        arguments: dict[str, Any],
+        read_before: list[dict[str, Any]],
     ) -> ActionStatus:
         """Return the status before this call. Only APPROVED allows the caller to execute it."""
         async with self._db.begin() as tx:
@@ -113,10 +118,22 @@ class RunQueue:
                 if status == ActionStatus.APPROVED:
                     action.status = ActionStatus.STARTED
                 return status
-            action = Action(id=uuid4(), run_id=run.id, step=step, tool=tool, arguments=arguments)
+            action = Action(
+                id=uuid4(),
+                run_id=run.id,
+                step=step,
+                tool=tool,
+                arguments=arguments,
+                read_before=read_before,
+            )
             tx.add(action)
             run.status, run.lease_until = RunStatus.WAITING, None
-            data = {"action_id": str(action.id), "tool": tool, "arguments": arguments}
+            data = {
+                "action_id": str(action.id),
+                "tool": tool,
+                "arguments": arguments,
+                "read_before": read_before,
+            }
             tx.add(Event(run_id=run.id, type="approval_needed", data=data))
         raise ApprovalNeeded
 

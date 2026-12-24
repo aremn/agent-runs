@@ -66,7 +66,8 @@ async def run_agent(
     messages = claim.messages or [{"role": "user", "content": claim.input}]
     while True:
         if call := _next_call(messages):
-            result = await _execute(tools, queue, claim, len(messages), call["function"])
+            seen = _calls_with_results([*history, *messages])
+            result = await _execute(tools, queue, claim, len(messages), call["function"], seen)
             content = json.dumps(result)
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": content})
             await queue.save(claim, messages)
@@ -92,8 +93,19 @@ def _next_call(messages: list[dict[str, Any]]) -> dict[str, Any] | None:
     return calls[answered] if answered < len(calls) else None
 
 
+def _calls_with_results(messages: list[dict[str, Any]]) -> list[dict[str, str]]:
+    calls = [call["function"] for message in messages for call in message.get("tool_calls") or []]
+    results = [message for message in messages if message["role"] == "tool"]
+    return [call for call, _ in zip(calls, results, strict=False)]  # the last ones have no result
+
+
 async def _execute(
-    tools: Tools, queue: RunQueue, claim: Claim, step: int, function: dict[str, str]
+    tools: Tools,
+    queue: RunQueue,
+    claim: Claim,
+    step: int,
+    function: dict[str, str],
+    seen: list[dict[str, str]],
 ) -> dict[str, Any]:
     name, arguments = function["name"], function["arguments"]
     if error := tools.error_in(name, arguments):
@@ -104,7 +116,7 @@ async def _execute(
         if not tools.needs_approval(name):
             return await tools.call(name, arguments)
 
-        match await queue.start_action(claim, step, name, json.loads(arguments)):
+        match await queue.start_action(claim, step, name, json.loads(arguments), seen):
             case ActionStatus.DECLINED:
                 return DECLINED
             case ActionStatus.STARTED:  # by a worker that never saved a result

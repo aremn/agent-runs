@@ -60,6 +60,11 @@ class ActionOut(BaseModel):
     run_id: UUID
     tool: str
     arguments: dict[str, Any]
+    request: str = Field(description="What the user asked for in this run")
+    read_before: list[dict[str, Any]] | None = Field(
+        description="Tool calls whose results the agent had seen. If the request does not ask for "
+        "this action, the idea came from one of them."
+    )
     status: ActionStatus
 
 

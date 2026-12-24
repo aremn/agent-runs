@@ -70,7 +70,8 @@ class Tools:
         return self
 
     async def __aexit__(self, *error: Any) -> None:
-        await self._stack.__aexit__(*error)
+        # Given the error, the MCP client would wrap it in an ExceptionGroup that nobody catches.
+        await self._stack.aclose()
 
     async def _connect(self, name: str, server: McpServer) -> None:
         headers = {}

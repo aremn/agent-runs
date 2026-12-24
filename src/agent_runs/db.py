@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import BigInteger, DateTime, ForeignKey, Index, UniqueConstraint, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 Database = async_sessionmaker[AsyncSession]
 
@@ -109,9 +109,17 @@ class Action(Base):
     step: Mapped[int]  # position of the call's result in Run.messages
     tool: Mapped[str]
     arguments: Mapped[dict[str, Any]]
+    # Every tool call whose result the model had seen. Any of them can hold planted instructions.
+    read_before: Mapped[list[dict[str, Any]] | None]
     status: Mapped[str] = mapped_column(default=ActionStatus.WAITING)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
     decided_at: Mapped[datetime | None]
+
+    run: Mapped[Run] = relationship(lazy="joined")
+
+    @property
+    def request(self) -> str:
+        return self.run.input
 
 
 class Event(Base):

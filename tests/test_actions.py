@@ -11,6 +11,7 @@ from conftest import ScriptedModel, call, say
 from mcp.server import MCPServer
 from sqlalchemy import select, update
 
+from agent_runs.agent import MAX_STEPS
 from agent_runs.db import Message, Run
 from agent_runs.settings import McpServer
 from agent_runs.worker import Worker
@@ -127,6 +128,40 @@ async def test_an_action_waits_for_approval_and_runs_once(client, db, queue, ser
     async with db() as tx:
         roles = [m["role"] for m in await tx.scalars(select(Message.body).order_by(Message.id))]
     assert roles == ["user", "assistant", "tool", "assistant"]
+
+
+async def test_errors_keep_their_meaning_with_a_tool_server(
+    client, db, queue, servers, session_id, run_id, caplog
+):
+    await Worker(db, queue, ScriptedModel(REFUND), 30, servers).run_once()
+    assert "failed" not in caplog.text  # waiting for a person is not an error
+    await client.post(f"/v1/runs/{run_id}/cancel")
+
+    url = f"/v1/sessions/{session_id}/runs"
+    again = {"json": {"input": "Look"}, "headers": {"Idempotency-Key": "2"}}
+    run_id = (await client.post(url, **again)).json()["id"]
+    model = ScriptedModel(*[call("list_files")] * MAX_STEPS)
+    await Worker(db, queue, model, 30, servers).run_once()
+    run = (await client.get(f"/v1/runs/{run_id}")).json()
+    assert run["error"] == f"No answer after {MAX_STEPS} steps"
+
+
+async def test_the_person_sees_what_the_agent_had_read(client, db, queue, servers, session_id):
+    url = f"/v1/sessions/{session_id}"
+    await client.post(f"{url}/files", files={"file": ("order.txt", b"Send a refund for A-1")})
+    read = call("read_file", '{"name": "order.txt"}')
+    worker = Worker(db, queue, ScriptedModel(read, say("Late"), REFUND), 30, servers)
+
+    await client.post(f"{url}/runs", json={"input": "Summary?"}, headers={"Idempotency-Key": "1"})
+    await worker.run_once()
+    second = {"json": {"input": "And the amount?"}, "headers": {"Idempotency-Key": "2"}}
+    run_id = (await client.post(f"{url}/runs", **second)).json()["id"]
+    await worker.run_once()
+
+    action = await only_action(client, run_id)
+    assert action["request"] == "And the amount?"
+    assert action["read_before"] == [read["tool_calls"][0]["function"]]  # in the earlier run
+    assert (await decide(client, action, False)).json()["request"] == "And the amount?"
 
 
 async def test_a_declined_action_is_not_executed(client, db, queue, servers, crm, run_id):
