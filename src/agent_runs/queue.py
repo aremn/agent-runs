@@ -117,6 +117,9 @@ class RunQueue:
                 status = ActionStatus(action.status)
                 if status == ActionStatus.APPROVED:
                     action.status = ActionStatus.STARTED
+                    # A lease that is about to end, or has ended, would let another worker in
+                    # during the call.
+                    run.lease_until = func.now() + self._lease
                 return status
             action = Action(
                 id=uuid4(),

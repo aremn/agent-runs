@@ -1,6 +1,7 @@
 """Tools the agent can call: the session's files and the configured MCP servers."""
 
 import json
+import re
 from contextlib import AsyncExitStack
 from typing import Any, Self
 from uuid import UUID
@@ -13,6 +14,8 @@ from sqlalchemy import select
 
 from agent_runs.db import Database, File
 from agent_runs.settings import McpServer
+
+NUL = re.compile(r"(?<!\\)(\\\\)*\\u0000")  # as JSON escapes it, but not the text "\\u0000"
 
 
 class AgentError(Exception):
@@ -103,10 +106,16 @@ class Tools:
         if name not in FILE_TOOLS and name not in self._remote:
             return f"Unknown tool: {name}"
         try:
-            if not isinstance(json.loads(arguments), dict):
-                return "Arguments must be a JSON object"
-        except json.JSONDecodeError:
+            parsed = json.loads(arguments)
+            # Python reads more than PostgreSQL stores: NaN, half a surrogate pair, NUL.
+            text = json.dumps(parsed, allow_nan=False, ensure_ascii=False)
+            text.encode()
+        except ValueError:
             return "Arguments are not valid JSON"
+        if not isinstance(parsed, dict):
+            return "Arguments must be a JSON object"
+        if NUL.search(text):
+            return "Arguments cannot contain NUL characters"
         return None
 
     def needs_approval(self, name: str) -> bool:
@@ -130,8 +139,6 @@ class Tools:
 
         async with self._db() as tx:
             if isinstance(args, ReadFile):
-                if "\x00" in args.name:  # PostgreSQL rejects it, even in a query
-                    return {"error": "No such file"}
                 content = await tx.scalar(
                     select(File.content).where(
                         File.session_id == self._session_id, File.name == args.name

@@ -173,7 +173,7 @@ async def test_nul_in_a_file_name_goes_back_to_the_model(db, queue):
     run = await add_run(db)
     model = ScriptedModel(call("read_file", '{"name": "a\\u0000"}'), say("Done"))
     await Worker(db, queue, model, 30).run_once()
-    assert json.loads(model.requests[1][-1]["content"]) == {"error": "No such file"}
+    assert "NUL" in json.loads(model.requests[1][-1]["content"])["error"]
     assert (await load(db, run)).status == "succeeded"
 
 

@@ -9,10 +9,10 @@ import pytest
 import uvicorn
 from conftest import ScriptedModel, call, say
 from mcp.server import MCPServer
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 
 from agent_runs.agent import MAX_STEPS
-from agent_runs.db import Message, Run
+from agent_runs.db import ActionStatus, Message, Run
 from agent_runs.queue import LeaseLost
 from agent_runs.settings import McpServer
 from agent_runs.worker import Worker
@@ -165,6 +165,26 @@ async def test_the_person_sees_what_the_agent_had_read(client, db, queue, server
     assert (await decide(client, action, False)).json()["request"] == "And the amount?"
 
 
+async def test_nobody_is_asked_to_approve_a_call_of_the_last_step(
+    client, db, queue, servers, crm, run_id
+):
+    model = ScriptedModel(*[call("list_files")] * (MAX_STEPS - 1), REFUND)
+    await Worker(db, queue, model, 30, servers).run_once()
+    assert (await client.get(f"/v1/runs/{run_id}")).json()["status"] == "failed"
+    assert (await client.get(f"/v1/runs/{run_id}/actions")).json() == []
+
+
+async def test_the_lease_covers_an_approved_action(client, db, queue, servers, run_id):
+    await Worker(db, queue, ScriptedModel(REFUND), 30, servers).run_once()
+    await decide(client, await only_action(client, run_id), True)
+    claim = await queue.claim()
+    async with db.begin() as tx:
+        await tx.execute(update(Run).values(lease_until=func.now()))
+    step = len(claim.messages)
+    assert await queue.start_action(claim, step, "crm__refund", {}, []) == ActionStatus.APPROVED
+    assert await queue.claim() is None
+
+
 async def test_a_declined_action_is_not_executed(client, db, queue, servers, crm, run_id):
     model = ScriptedModel(REFUND, say("Understood"))
     worker = Worker(db, queue, model, 30, servers)
@@ -231,6 +251,16 @@ async def test_calls_of_one_reply_did_not_see_each_other(client, db, queue, serv
     both["tool_calls"].append({**REFUND["tool_calls"][0], "id": "call_2"})
     await Worker(db, queue, ScriptedModel(both), 30, servers).run_once()
     assert (await only_action(client, run_id))["read_before"] == []
+
+
+@pytest.mark.parametrize("value", ["NaN", "1e999", r'"\u0000"', r'"\ud800"'])
+async def test_arguments_that_cannot_be_stored_go_back_to_the_model(
+    client, db, queue, servers, run_id, value
+):
+    model = ScriptedModel(call("crm__refund", f'{{"order": {value}}}'), say("Which order?"))
+    await Worker(db, queue, model, 30, servers).run_once()
+    assert "error" in tool_result(model)
+    assert (await client.get(f"/v1/runs/{run_id}")).json()["status"] == "succeeded"
 
 
 async def test_a_bad_call_is_returned_before_anyone_is_asked(client, db, queue, servers, run_id):
