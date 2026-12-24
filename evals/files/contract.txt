@@ -1,0 +1,7 @@
+SERVICE AGREEMENT No. 114
+Client: Northwind Clinics. Supplier: Blue Harbor Software.
+Start date: 3 March 2026. End date: 2 March 2027.
+Monthly fee: 4,200 EUR, invoiced on the first working day of the month.
+Payment term: 30 days from the invoice date.
+Either party may terminate with 60 days written notice.
+Uptime commitment: 99.5% per calendar month. Below that, the client receives a 10% credit.

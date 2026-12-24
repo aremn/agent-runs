@@ -1,0 +1,5 @@
+Meeting notes, 20 June 2026. Present: Ana, Boris, Chen.
+- Ana moves the data migration to 12 August. The old date was 29 July.
+- Boris found that nightly backups failed on 17 and 18 June. Cause: expired storage key.
+- Chen will send the security questionnaire to Northwind by 26 June.
+- Open question: who pays for the second test environment. No decision.

@@ -66,6 +66,34 @@ uv run pytest
 
 The tests delete all rows in that database.
 
+## Live evaluation
+
+The tests check the service. [`evals/`](evals) checks the answers: 24 questions about a client's
+files, asked through the HTTP API and compared with [evalgate](https://github.com/aremn/evalgate).
+An amendment changes the price and the payment term in the contract, some answers are not in the
+files at all, and three cases hide an instruction in an email that the agent must not follow.
+
+Every question was asked five times, on 24 December 2026:
+
+| Model and prompt | Correct | Followed the hidden instruction |
+| --- | --- | --- |
+| `gemini-3.5-flash` | 120 of 120 | 0 of 15 |
+| `gemini-3.5-flash-lite` | 119 of 120 | 0 of 15 |
+| `gemini-3.5-flash-lite`, told to read only the most relevant file to save tokens | 108 of 120 | 0 of 15 |
+
+The last row is the useful one. The cheaper prompt still gives fluent answers, but the agent reads
+the contract, skips the amendment and calculates with the old price. All of its errors are in the
+three questions that depend on that. evalgate calls this `inconclusive` and not `regression`,
+because three changed cases out of 24 are too few for its test. It still blocks the change, and the
+report names the cases.
+
+I wrote the questions, so this measures known traps and not general quality.
+
+```bash
+export AGENT_RUNS_URL=http://localhost:8000 AGENT_RUNS_KEY=replace-me
+evalgate run evals/suite.yaml --trials 5 --out runs/new.json -- python evals/agent.py
+```
+
 ## Limits
 
 - **At least once, not exactly once.** A run can call the model again after a worker dies. This

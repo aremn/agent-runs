@@ -1,0 +1,7 @@
+id,opened,severity,status,title
+301,2026-06-02,low,closed,Typo on login page
+302,2026-06-05,high,open,Export times out for large clinics
+303,2026-06-11,high,closed,Wrong time zone in reminders
+304,2026-06-17,critical,open,Backups failing
+305,2026-06-19,low,open,Logo is blurry
+306,2026-06-23,high,open,Duplicate patient records after import
