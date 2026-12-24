@@ -82,7 +82,7 @@ async def run_agent(
                 raise AgentError("The model returned an empty answer")
             return reply["content"], messages
         # Before the calls of the last reply: nobody would see the result of an action.
-        if sum(message["role"] == "assistant" for message in messages) == MAX_STEPS:
+        if sum(message["role"] == "assistant" for message in messages) >= MAX_STEPS:
             raise AgentError(f"No answer after {MAX_STEPS} steps")
         await queue.save(claim, messages, calls=[c["function"] for c in reply["tool_calls"]])
 
