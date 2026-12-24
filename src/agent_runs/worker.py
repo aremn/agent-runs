@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import signal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -76,6 +77,16 @@ class Worker:
             await self._queue.renew(claim)
 
 
+async def run_until_sigterm(worker: Worker, poll_seconds: float) -> None:
+    """On SIGTERM finish the current run and take no other."""
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    signal.signal(signal.SIGTERM, lambda *_: loop.call_soon_threadsafe(stop.set))
+    while not stop.is_set():
+        if not await worker.run_once():
+            await asyncio.sleep(poll_seconds)
+
+
 async def serve(settings: WorkerSettings) -> None:
     engine = create_async_engine(settings.database_url)
     db = async_sessionmaker(engine, expire_on_commit=False)
@@ -83,9 +94,7 @@ async def serve(settings: WorkerSettings) -> None:
     model = OpenAIModel(settings.openai_api_key, settings.openai_model)
     worker = Worker(db, queue, model, settings.lease_seconds, settings.mcp_servers)
     try:
-        while True:
-            if not await worker.run_once():
-                await asyncio.sleep(settings.poll_seconds)
+        await run_until_sigterm(worker, settings.poll_seconds)
     finally:
         await engine.dispose()
 

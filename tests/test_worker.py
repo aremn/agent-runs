@@ -1,13 +1,14 @@
 import asyncio
 import json
+import signal
 
 import pytest
 from conftest import ScriptedModel, call, say
 from sqlalchemy import select, update
 
-from agent_runs.db import Event, File, Message, Run, Session
+from agent_runs.db import Event, File, Message, Run, RunStatus, Session
 from agent_runs.queue import LeaseLost, cancel
-from agent_runs.worker import Worker
+from agent_runs.worker import Worker, run_until_sigterm
 
 
 async def add_run(db, session_id=None, text="Question"):
@@ -85,6 +86,24 @@ async def test_workers_never_claim_the_same_run(db, queue):
     claimed = [claim.run_id for claim in claims if claim]
     assert len(claimed) == len(set(claimed))
     assert set(claimed) == runs
+
+
+async def test_sigterm_lets_the_current_run_finish(db, queue):
+    class StoppedModel(ScriptedModel):
+        async def reply(self, messages, tools):
+            signal.raise_signal(signal.SIGTERM)
+            await asyncio.sleep(0.05)
+            return await super().reply(messages, tools)
+
+    first, second = await add_run(db), await add_run(db)
+    before = signal.getsignal(signal.SIGTERM)
+    try:
+        worker = Worker(db, queue, StoppedModel(say("Done"), say("Too late")), 30)
+        await asyncio.wait_for(run_until_sigterm(worker, 0.01), 10)
+    finally:
+        signal.signal(signal.SIGTERM, before)
+    assert (await load(db, first)).status == RunStatus.SUCCEEDED
+    assert (await load(db, second)).status == RunStatus.QUEUED
 
 
 async def test_late_worker_cannot_overwrite_the_new_owner(db, queue):

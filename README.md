@@ -177,7 +177,8 @@ for a refund the user wants.
 ## Limits
 
 - **Model calls and reading tools run at least once.** A worker that dies before it saves a step
-  repeats it. Actions run at most once, so after a crash a person may have to check one.
+  repeats it. Actions run at most once, so after a crash a person may have to check one. A normal
+  stop (`SIGTERM`) is not a crash: the worker finishes its run first. Compose gives it 5 minutes.
 - **A failed run leaves no messages in the session**, so the next run does not know about actions
   it made. They stay visible in `/v1/runs/{id}/actions`.
 - **A waiting run waits forever** and holds its session. Decline or cancel it to continue.
