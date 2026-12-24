@@ -84,9 +84,16 @@ async def test_bad_tool_calls_go_back_to_the_model(db, queue):
     assert (await load(db, run)).status == "succeeded"
 
 
-async def test_a_lost_database_connection_does_not_fail_the_run(db, queue, monkeypatch):
+@pytest.mark.parametrize(
+    "error",
+    [
+        DBAPIError("COMMIT", None, OSError("reset"), connection_invalidated=True),
+        ConnectionRefusedError(),
+    ],
+)
+async def test_a_lost_database_connection_does_not_fail_the_run(db, queue, monkeypatch, error):
     async def disconnect(*_):
-        raise DBAPIError("COMMIT", None, OSError("reset"), connection_invalidated=True)
+        raise error
 
     run = await add_run(db)
     monkeypatch.setattr(queue, "succeed", disconnect)

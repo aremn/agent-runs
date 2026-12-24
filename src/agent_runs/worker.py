@@ -68,7 +68,8 @@ class Worker:
         except AgentError as error:
             await self._queue.fail(claim, str(error))
         except Exception as error:
-            if isinstance(error, DBAPIError) and error.connection_invalidated:
+            lost = isinstance(error, DBAPIError) and error.connection_invalidated
+            if lost or isinstance(error, ConnectionError):  # asyncpg does not wrap a refused one
                 raise  # the lease ends and the run goes on from its last saved step
             logger.exception("Run %s failed", claim.run_id)
             await self._queue.fail(claim, "Internal error")
