@@ -93,6 +93,8 @@ class SessionFiles:
 
         async with self._db() as tx:
             if isinstance(args, ReadFile):
+                if "\x00" in args.name:  # PostgreSQL rejects it, even in a query
+                    return {"error": "No such file"}
                 content = await tx.scalar(
                     select(File.content).where(
                         File.session_id == self._session_id, File.name == args.name

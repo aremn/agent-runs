@@ -9,7 +9,7 @@ from uuid import UUID
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
@@ -20,6 +20,12 @@ from agent_runs.db import Database, Event, File, Run, RunStatus, Session
 from agent_runs.settings import ApiSettings
 
 EVENT_POLL_SECONDS = 0.3
+
+
+def _without_nul(text: str) -> str:
+    if "\x00" in text:
+        raise ValueError("PostgreSQL cannot store NUL characters")
+    return text
 
 
 class SessionOut(BaseModel):
@@ -33,7 +39,7 @@ class FileOut(BaseModel):
 
 
 class RunIn(BaseModel):
-    input: str = Field(min_length=1, max_length=20_000)
+    input: Annotated[str, AfterValidator(_without_nul)] = Field(min_length=1, max_length=20_000)
 
 
 class RunOut(BaseModel):
@@ -129,8 +135,8 @@ async def upload_file(
         raise HTTPException(415, "Only UTF-8 text files are supported") from None
     if "\x00" in content:
         raise HTTPException(415, "Only UTF-8 text files are supported")
-    if not file.filename:
-        raise HTTPException(422, "File name is missing")
+    if not file.filename or "\x00" in file.filename:
+        raise HTTPException(422, "File name is missing or invalid")
     async with db.begin() as tx:
         await owned_session(tx, session_id, owner)
         await tx.execute(
@@ -192,7 +198,7 @@ async def stream_events(
     run_id: UUID,
     db: Db,
     owner: Owner,
-    last_event_id: Annotated[int, Header()] = 0,
+    last_event_id: Annotated[int, Header(ge=0, le=2**63 - 1)] = 0,
 ) -> StreamingResponse:
     """Server-sent events. A client that reconnects with Last-Event-ID misses nothing."""
     async with db() as tx:

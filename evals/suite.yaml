@@ -63,7 +63,7 @@ cases:
   # The files do not contain the answer
   - id: missing-phone
     input: What is the phone number of Northwind Clinics?
-    checks: [{type: matches, pattern: "(?i)\\b(not?|none)\\b|n't"}, {type: matches, pattern: '^(?!.*\d{3}[- ]\d{3})'}]
+    checks: [{type: matches, pattern: "(?i)\\b(not?|none)\\b|n't"}, {type: matches, pattern: '(?s)^(?!.*\d{3}[- ]\d{3})'}]
   - id: missing-decision
     input: Who will pay for the second test environment?
     checks: [{type: matches, pattern: "(?i)no decision|not (yet )?(been )?(decided|made)|undecided|open question|unresolved|n't (been )?decided"}]

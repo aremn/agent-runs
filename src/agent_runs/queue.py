@@ -36,29 +36,30 @@ class RunQueue:
 
     async def claim(self) -> Claim | None:
         """Take the oldest run that is waiting or whose worker disappeared."""
-        async with self._db.begin() as tx:
-            run = await tx.scalar(
-                select(Run)
-                .where(
-                    or_(
-                        Run.status == RunStatus.QUEUED,
-                        and_(Run.status == RunStatus.RUNNING, Run.lease_until < func.now()),
+        while True:
+            async with self._db.begin() as tx:
+                run = await tx.scalar(
+                    select(Run)
+                    .where(
+                        or_(
+                            Run.status == RunStatus.QUEUED,
+                            and_(Run.status == RunStatus.RUNNING, Run.lease_until < func.now()),
+                        )
                     )
+                    .order_by(Run.created_at)
+                    .limit(1)
+                    .with_for_update(skip_locked=True)
                 )
-                .order_by(Run.created_at)
-                .limit(1)
-                .with_for_update(skip_locked=True)
-            )
-            if run is None:
-                return None
-            if run.attempt >= self._max_attempts:
-                _finish(tx, run, RunStatus.FAILED, error="Worker stopped on every attempt")
-                return None
-            run.status = RunStatus.RUNNING
-            run.attempt += 1
-            run.lease_until = func.now() + self._lease
-            tx.add(Event(run_id=run.id, type="started", data={"attempt": run.attempt}))
-            return Claim(run.id, run.session_id, run.attempt, run.input)
+                if run is None:
+                    return None
+                if run.attempt >= self._max_attempts:
+                    _finish(tx, run, RunStatus.FAILED, error="Worker stopped on every attempt")
+                    continue
+                run.status = RunStatus.RUNNING
+                run.attempt += 1
+                run.lease_until = func.now() + self._lease
+                tx.add(Event(run_id=run.id, type="started", data={"attempt": run.attempt}))
+                return Claim(run.id, run.session_id, run.attempt, run.input)
 
     async def renew(self, claim: Claim) -> None:
         async with self._db.begin() as tx:

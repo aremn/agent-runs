@@ -80,3 +80,10 @@ async def test_events_resume_after_the_last_seen_one(client, session_id, db, que
     last_id = started.splitlines()[0].removeprefix("id: ")
     rest = await client.get(f"/v1/runs/{run_id}/events", headers={"Last-Event-ID": last_id})
     assert rest.text == f"{succeeded}\n\n"
+
+
+async def test_values_postgres_cannot_store_are_rejected(client, session_id):
+    assert (await start(client, session_id, text="a\x00b")).status_code == 422
+    run = (await start(client, session_id)).json()["id"]
+    response = await client.get(f"/v1/runs/{run}/events", headers={"Last-Event-ID": "9" * 20})
+    assert response.status_code == 422

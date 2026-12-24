@@ -84,7 +84,7 @@ async def test_workers_never_claim_the_same_run(db, queue):
     claims = await asyncio.gather(*(queue.claim() for _ in range(8)))
     claimed = [claim.run_id for claim in claims if claim]
     assert len(claimed) == len(set(claimed))
-    assert set(claimed) <= runs
+    assert set(claimed) == runs
 
 
 async def test_late_worker_cannot_overwrite_the_new_owner(db, queue):
@@ -110,6 +110,24 @@ async def test_run_fails_after_the_last_attempt(db, queue):
     assert await queue.claim() is None
     run = await load(db, run)
     assert (run.status, run.error) == ("failed", "Worker stopped on every attempt")
+
+
+async def test_exhausted_run_does_not_hide_the_next_one(db, queue):
+    exhausted = await add_run(db)
+    for _ in range(2):
+        assert await queue.claim()
+        await expire_lease(db, exhausted)
+    waiting = await add_run(db)
+    assert (await queue.claim()).run_id == waiting.id
+    assert (await load(db, exhausted)).status == "failed"
+
+
+async def test_nul_in_a_file_name_goes_back_to_the_model(db, queue):
+    run = await add_run(db)
+    model = ScriptedModel(call("read_file", '{"name": "a\\u0000"}'), say("Done"))
+    await Worker(db, queue, model, 30).run_once()
+    assert json.loads(model.requests[1][-1]["content"]) == {"error": "No such file"}
+    assert (await load(db, run)).status == "succeeded"
 
 
 async def test_cancel_stops_a_model_call_in_progress(db, queue):

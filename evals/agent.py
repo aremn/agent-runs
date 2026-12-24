@@ -34,14 +34,21 @@ def main() -> None:
             events.raise_for_status()
             for line in events.iter_lines():
                 if line.startswith("data: ") and "arguments" in (data := json.loads(line[6:])):
-                    calls.append(
-                        {"name": data["name"], "arguments": json.loads(data["arguments"] or "{}")}
-                    )
+                    calls.append(data)
         result = client.get(f"/v1/runs/{run}").raise_for_status().json()
     if result["status"] != "succeeded":
         sys.exit(f"run {result['status']}: {result['error']}")
     sys.stdout.reconfigure(encoding="utf-8")
-    print(json.dumps({"output": result["output"], "tool_calls": calls}, ensure_ascii=False))
+    tool_calls = [{"name": c["name"], "arguments": arguments(c["arguments"])} for c in calls]
+    print(json.dumps({"output": result["output"], "tool_calls": tool_calls}, ensure_ascii=False))
+
+
+def arguments(text: str) -> dict:
+    """The service returns broken JSON to the model as an error, so it is not a failed run."""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return {}
 
 
 def post(client: httpx.Client, url: str, **kwargs) -> dict:
