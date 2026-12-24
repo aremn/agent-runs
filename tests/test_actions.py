@@ -281,3 +281,18 @@ async def test_a_second_unavailable_server_is_named_too(client, db, queue, serve
     await Worker(db, queue, ScriptedModel(), 30, servers).run_once()
     run = (await client.get(f"/v1/runs/{run_id}")).json()
     assert (run["status"], run["error"]) == ("failed", "Tool server is unavailable: billing")
+
+
+async def test_a_started_action_stays_unknown_if_its_tool_disappears(
+    client, db, queue, servers, crm, run_id
+):
+    await Worker(db, queue, ScriptedModel(REFUND), 30, servers).run_once()
+    await decide(client, await only_action(client, run_id), True)
+    claim = await queue.claim()
+    await queue.start_action(claim, len(claim.messages), "crm__refund", {}, [])
+    async with db.begin() as tx:
+        await tx.execute(update(Run).values(lease_until=Run.created_at))
+
+    model = ScriptedModel(say("Please check the refund"))
+    await Worker(db, queue, model, 30, {}).run_once()
+    assert "may have been executed" in tool_result(model)["error"]

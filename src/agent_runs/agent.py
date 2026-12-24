@@ -6,7 +6,7 @@ from openai import AsyncOpenAI
 
 from agent_runs.db import ActionStatus
 from agent_runs.queue import Claim, RunQueue
-from agent_runs.telemetry import tracer
+from agent_runs.telemetry import span as start_span
 from agent_runs.tools import AgentError, Tools
 
 logger = logging.getLogger(__name__)
@@ -39,7 +39,7 @@ class OpenAIModel:
     async def reply(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
     ) -> dict[str, Any]:
-        with tracer.start_as_current_span(f"chat {self._model}") as span:
+        with start_span(f"chat {self._model}") as span:
             span.set_attribute("gen_ai.operation.name", "chat")
             span.set_attribute("gen_ai.request.model", self._model)
             completion = await self._client.chat.completions.create(
@@ -115,8 +115,9 @@ async def _execute(
 ) -> dict[str, Any]:
     name, arguments = function["name"], function["arguments"]
     if error := tools.error_in(name, arguments):
-        return {"error": error}
-    with tracer.start_as_current_span(f"execute_tool {name}") as span:
+        # The server may have dropped the tool after another worker had started the action.
+        return UNKNOWN if await queue.was_started(claim, step) else {"error": error}
+    with start_span(f"execute_tool {name}") as span:
         span.set_attribute("gen_ai.operation.name", "execute_tool")
         span.set_attribute("gen_ai.tool.name", name)
         if not tools.needs_approval(name):

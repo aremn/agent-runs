@@ -4,8 +4,12 @@ import signal
 
 import pytest
 from conftest import ScriptedModel, call, say
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from sqlalchemy import select, update
 
+from agent_runs import telemetry
 from agent_runs.db import Event, File, Message, Run, RunStatus, Session
 from agent_runs.queue import LeaseLost, cancel
 from agent_runs.worker import Worker, run_until_sigterm
@@ -200,3 +204,21 @@ async def test_cancel_stops_a_model_call_in_progress(db, queue):
     async with db() as tx:
         types = await tx.scalars(select(Event.type).order_by(Event.id))
     assert list(types) == ["started", "cancelled"]
+
+
+async def test_an_answer_that_cannot_be_stored_fails_the_run_and_not_the_worker(db, queue):
+    run = await add_run(db)
+    await Worker(db, queue, ScriptedModel(say("a\0b")), 30).run_once()
+    assert (await load(db, run)).status == RunStatus.FAILED
+
+
+def test_a_failed_span_does_not_repeat_the_error_message(monkeypatch):
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(telemetry, "tracer", provider.get_tracer("test"))
+    with pytest.raises(ValueError), telemetry.span("chat"):
+        raise ValueError("bad request: <the whole prompt>")
+    [span] = exporter.get_finished_spans()
+    assert span.attributes["error.type"] == "ValueError"
+    assert "prompt" not in span.to_json()

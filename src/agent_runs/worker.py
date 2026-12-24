@@ -40,7 +40,7 @@ class Worker:
                 # A lost lease raises in the heartbeat, which cancels the model call.
                 heartbeat = group.create_task(self._heartbeat(claim))
                 context = telemetry.continue_trace(claim.traceparent)
-                with telemetry.tracer.start_as_current_span("agent run", context) as span:
+                with telemetry.span("agent run", context) as span:
                     span.set_attribute("agent_runs.run_id", str(claim.run_id))
                     span.set_attribute("agent_runs.attempt", claim.attempt)
                     await self._execute(claim)
@@ -61,6 +61,7 @@ class Worker:
                 output, messages = await run_agent(
                     self._model, tools, self._queue, claim, list(history)
                 )
+            await self._queue.succeed(claim, output, messages)
         except LeaseLost:
             raise
         except AgentError as error:
@@ -68,8 +69,6 @@ class Worker:
         except Exception:
             logger.exception("Run %s failed", claim.run_id)
             await self._queue.fail(claim, "Internal error")
-        else:
-            await self._queue.succeed(claim, output, messages)
 
     async def _heartbeat(self, claim: Claim) -> None:
         while True:

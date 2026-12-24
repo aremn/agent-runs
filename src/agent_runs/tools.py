@@ -87,7 +87,7 @@ class Tools:
         client = await self._stack.enter_async_context(
             Client(transport, read_timeout_seconds=server.timeout_seconds)
         )
-        cursor = None
+        cursor, seen = None, set()
         while True:
             page = await client.list_tools(cursor=cursor)
             for tool in page.tools:
@@ -100,6 +100,9 @@ class Tools:
             cursor = page.next_cursor
             if cursor is None:
                 return
+            if cursor in seen:
+                raise RuntimeError(f"The server repeats a page of its tools: {cursor}")
+            seen.add(cursor)
 
     def error_in(self, name: str, arguments: str) -> str | None:
         """Explain to the model why a call makes no sense, before anyone is asked to approve it."""

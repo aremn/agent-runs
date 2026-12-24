@@ -140,6 +140,11 @@ class RunQueue:
             tx.add(Event(run_id=run.id, type="approval_needed", data=data))
         raise ApprovalNeeded
 
+    async def was_started(self, claim: Claim, step: int) -> bool:
+        async with self._db() as tx:
+            action = await tx.scalar(_action(claim, step))
+        return action is not None and action.status in (ActionStatus.STARTED, ActionStatus.FINISHED)
+
     async def finish_action(self, claim: Claim, step: int) -> None:
         async with self._db.begin() as tx:
             await _owned(tx, claim)
