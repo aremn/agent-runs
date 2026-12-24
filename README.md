@@ -113,6 +113,9 @@ uv run pytest
 
 The tests delete all rows in that database.
 
+CI also starts the whole stack in the containers, approves a refund there and stops the worker
+before the answer: the refund must happen once and the run must still finish.
+
 ## Live evaluation
 
 The tests check the service. [`evals/`](evals) checks the answers: 24 questions about a client's
