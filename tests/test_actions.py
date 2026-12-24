@@ -13,6 +13,7 @@ from sqlalchemy import select, update
 
 from agent_runs.agent import MAX_STEPS
 from agent_runs.db import Message, Run
+from agent_runs.queue import LeaseLost
 from agent_runs.settings import McpServer
 from agent_runs.worker import Worker
 
@@ -203,6 +204,35 @@ async def test_an_action_is_not_repeated_after_a_worker_dies(
     assert (await client.get(f"/v1/runs/{run_id}")).json()["status"] == "succeeded"
 
 
+async def test_an_action_is_not_repeated_if_only_its_result_was_lost(
+    client, db, queue, servers, crm, run_id, monkeypatch
+):
+    await Worker(db, queue, ScriptedModel(REFUND), 30, servers).run_once()
+    await decide(client, await only_action(client, run_id), True)
+
+    async def lose_the_lease(*_, **__):
+        raise LeaseLost
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "save", lose_the_lease)
+        await Worker(db, queue, ScriptedModel(), 30, servers).run_once()
+    assert (await only_action(client, run_id))["status"] == "finished"
+    async with db.begin() as tx:
+        await tx.execute(update(Run).values(lease_until=Run.created_at))
+
+    model = ScriptedModel(say("Please check the refund"))
+    await Worker(db, queue, model, 30, servers).run_once()
+    assert crm.refunds == ["A-1"]
+    assert "may have been executed" in tool_result(model)["error"]
+
+
+async def test_calls_of_one_reply_did_not_see_each_other(client, db, queue, servers, run_id):
+    both = call("list_files")
+    both["tool_calls"].append({**REFUND["tool_calls"][0], "id": "call_2"})
+    await Worker(db, queue, ScriptedModel(both), 30, servers).run_once()
+    assert (await only_action(client, run_id))["read_before"] == []
+
+
 async def test_a_bad_call_is_returned_before_anyone_is_asked(client, db, queue, servers, run_id):
     model = ScriptedModel(call("crm__refund", "{"), call("crm__refund", "[]"), say("Sorry"))
     await Worker(db, queue, model, 30, servers).run_once()
@@ -214,3 +244,10 @@ async def test_an_unavailable_server_fails_the_run(client, db, queue, run_id):
     await Worker(db, queue, ScriptedModel(), 30, servers).run_once()
     run = (await client.get(f"/v1/runs/{run_id}")).json()
     assert (run["status"], run["error"]) == ("failed", "Tool server is unavailable: crm")
+
+
+async def test_a_second_unavailable_server_is_named_too(client, db, queue, servers, run_id):
+    servers = {**servers, "billing": McpServer(url="http://127.0.0.1:9/mcp")}
+    await Worker(db, queue, ScriptedModel(), 30, servers).run_once()
+    run = (await client.get(f"/v1/runs/{run_id}")).json()
+    assert (run["status"], run["error"]) == ("failed", "Tool server is unavailable: billing")

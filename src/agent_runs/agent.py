@@ -66,7 +66,7 @@ async def run_agent(
     messages = claim.messages or [{"role": "user", "content": claim.input}]
     while True:
         if call := _next_call(messages):
-            seen = _calls_with_results([*history, *messages])
+            seen = _calls_before_last_reply([*history, *messages])
             result = await _execute(tools, queue, claim, len(messages), call["function"], seen)
             # Escaped as \uXXXX, Russian text costs the model several times more tokens.
             content = json.dumps(result, ensure_ascii=False)
@@ -88,16 +88,20 @@ async def run_agent(
 
 def _next_call(messages: list[dict[str, Any]]) -> dict[str, Any] | None:
     """The first tool call of the last reply that has no result yet."""
-    last = max(i for i, message in enumerate(messages) if message["role"] != "tool")
+    last = _last_reply(messages)
     answered = len(messages) - last - 1
     calls = messages[last].get("tool_calls") or []
     return calls[answered] if answered < len(calls) else None
 
 
-def _calls_with_results(messages: list[dict[str, Any]]) -> list[dict[str, str]]:
-    calls = [call["function"] for message in messages for call in message.get("tool_calls") or []]
-    results = [message for message in messages if message["role"] == "tool"]
-    return [call for call, _ in zip(calls, results, strict=False)]  # the last ones have no result
+def _calls_before_last_reply(messages: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """The model wrote all calls of one reply together, before it saw any of their results."""
+    before = messages[: _last_reply(messages)]
+    return [call["function"] for message in before for call in message.get("tool_calls") or []]
+
+
+def _last_reply(messages: list[dict[str, Any]]) -> int:
+    return max(i for i, message in enumerate(messages) if message["role"] != "tool")
 
 
 async def _execute(
@@ -117,11 +121,11 @@ async def _execute(
         if not tools.needs_approval(name):
             return await tools.call(name, arguments)
 
-        match await queue.start_action(claim, step, name, json.loads(arguments), seen):
-            case ActionStatus.DECLINED:
-                return DECLINED
-            case ActionStatus.STARTED:  # by a worker that never saved a result
-                return UNKNOWN
+        status = await queue.start_action(claim, step, name, json.loads(arguments), seen)
+        if status == ActionStatus.DECLINED:
+            return DECLINED
+        if status != ActionStatus.APPROVED:  # another worker started it and never saved a result
+            return UNKNOWN
         try:
             result = await tools.call(name, arguments)
         except Exception:

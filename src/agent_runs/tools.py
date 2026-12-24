@@ -60,13 +60,15 @@ class Tools:
         ]
 
     async def __aenter__(self) -> Self:
-        async with self._stack:
+        try:
             for name, server in self._servers.items():
                 try:
                     await self._connect(name, server)
                 except Exception as error:
                     raise AgentError(f"Tool server is unavailable: {name}") from error
-            self._stack = self._stack.pop_all()
+        except BaseException:
+            await self.__aexit__()
+            raise
         return self
 
     async def __aexit__(self, *error: Any) -> None:
