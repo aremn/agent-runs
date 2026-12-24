@@ -1,0 +1,181 @@
+"""Tool calls over the real MCP protocol, against a server started for the test."""
+
+import asyncio
+import json
+import socket
+from contextlib import asynccontextmanager
+
+import pytest
+import uvicorn
+from conftest import ScriptedModel, call, say
+from mcp.server import MCPServer
+from sqlalchemy import select, update
+
+from agent_runs.db import Message, Run
+from agent_runs.settings import McpServer
+from agent_runs.worker import Worker
+
+BOB = {"Authorization": "Bearer bob-key"}
+REFUND = call("crm__refund", '{"order": "A-1"}')
+
+
+class Crm:
+    """A server with one tool that reads and one that changes something."""
+
+    def __init__(self) -> None:
+        self.refunds: list[str] = []
+        self.refund_started = asyncio.Event()
+        self.hang = asyncio.Event()
+        self.hang.set()
+
+    @asynccontextmanager
+    async def serve(self):
+        server = MCPServer("crm")
+
+        @server.tool()
+        async def find_order(order: str) -> str:
+            """Find an order."""
+            if order != "A-1":
+                raise ValueError("No such order")
+            return "A-1: 50 EUR"
+
+        @server.tool()
+        async def refund(order: str) -> str:
+            """Refund an order."""
+            self.refunds.append(order)
+            self.refund_started.set()
+            await self.hang.wait()
+            return "refunded"
+
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        config = uvicorn.Config(server.streamable_http_app(), port=port, log_level="error")
+        http = uvicorn.Server(config)
+        task = asyncio.create_task(http.serve())
+        while not http.started:  # noqa: ASYNC110 - uvicorn has no event for it
+            await asyncio.sleep(0.01)
+        yield McpServer(url=f"http://127.0.0.1:{port}/mcp", read_only={"find_order"})
+        self.hang.set()
+        http.should_exit = True
+        await task
+
+
+@pytest.fixture
+def crm():
+    return Crm()
+
+
+@pytest.fixture
+async def servers(crm):
+    async with crm.serve() as server:
+        yield {"crm": server}
+
+
+@pytest.fixture
+async def run_id(client, session_id):
+    url = f"/v1/sessions/{session_id}/runs"
+    response = await client.post(url, json={"input": "Refund"}, headers={"Idempotency-Key": "k"})
+    return response.json()["id"]
+
+
+async def only_action(client, run_id):
+    (action,) = (await client.get(f"/v1/runs/{run_id}/actions")).json()
+    return action
+
+
+async def decide(client, action, approved, **kwargs):
+    url = f"/v1/actions/{action['id']}/decision"
+    return await client.post(url, json={"approved": approved}, **kwargs)
+
+
+def tool_result(model, request=-1):
+    return json.loads(model.requests[request][-1]["content"])
+
+
+async def test_reading_needs_no_approval(client, db, queue, servers, run_id):
+    model = ScriptedModel(
+        call("crm__find_order", '{"order": "A-1"}'),
+        call("crm__find_order", '{"order": "B-2"}'),
+        say("50 EUR"),
+    )
+    await Worker(db, queue, model, 30, servers).run_once()
+    assert tool_result(model, 1) == {"content": {"result": "A-1: 50 EUR"}}
+    assert "error" in tool_result(model, 2)
+    assert (await client.get(f"/v1/runs/{run_id}")).json()["status"] == "succeeded"
+    assert (await client.get(f"/v1/runs/{run_id}/actions")).json() == []
+
+
+async def test_an_action_waits_for_approval_and_runs_once(client, db, queue, servers, crm, run_id):
+    model = ScriptedModel(REFUND, say("Done"))
+    worker = Worker(db, queue, model, 30, servers)
+    await worker.run_once()
+    assert (await client.get(f"/v1/runs/{run_id}")).json()["status"] == "waiting"
+    assert crm.refunds == []
+    assert not await worker.run_once()  # nobody holds a waiting run
+
+    action = await only_action(client, run_id)
+    assert (action["tool"], action["arguments"]) == ("crm__refund", {"order": "A-1"})
+    assert (await decide(client, action, True, headers=BOB)).status_code == 404
+    decisions = await asyncio.gather(*(decide(client, action, True) for _ in range(3)))
+    assert sorted(r.status_code for r in decisions) == [200, 409, 409]
+
+    await worker.run_once()
+    assert crm.refunds == ["A-1"]
+    assert (await only_action(client, run_id))["status"] == "finished"
+    assert (await client.get(f"/v1/runs/{run_id}")).json()["output"] == "Done"
+    async with db() as tx:
+        roles = [m["role"] for m in await tx.scalars(select(Message.body).order_by(Message.id))]
+    assert roles == ["user", "assistant", "tool", "assistant"]
+
+
+async def test_a_declined_action_is_not_executed(client, db, queue, servers, crm, run_id):
+    model = ScriptedModel(REFUND, say("Understood"))
+    worker = Worker(db, queue, model, 30, servers)
+    await worker.run_once()
+    await decide(client, await only_action(client, run_id), False)
+    await worker.run_once()
+    assert "declined" in tool_result(model)["error"]
+    assert crm.refunds == []
+
+
+async def test_a_cancelled_run_cannot_be_approved(client, db, queue, servers, crm, run_id):
+    await Worker(db, queue, ScriptedModel(REFUND), 30, servers).run_once()
+    await client.post(f"/v1/runs/{run_id}/cancel")
+    assert (await decide(client, await only_action(client, run_id), True)).status_code == 409
+    assert crm.refunds == []
+
+
+async def test_an_action_is_not_repeated_after_a_worker_dies(
+    client, db, queue, servers, crm, run_id
+):
+    await Worker(db, queue, ScriptedModel(REFUND), 30, servers).run_once()
+    await decide(client, await only_action(client, run_id), True)
+
+    crm.hang.clear()
+    dying = asyncio.create_task(Worker(db, queue, ScriptedModel(), 30, servers).run_once())
+    async with asyncio.timeout(10):
+        await crm.refund_started.wait()
+    dying.cancel()
+    await asyncio.gather(dying, return_exceptions=True)
+    async with db.begin() as tx:
+        await tx.execute(update(Run).values(lease_until=Run.created_at))
+
+    model = ScriptedModel(say("Please check the refund"))
+    await Worker(db, queue, model, 30, servers).run_once()
+    assert crm.refunds == ["A-1"]
+    assert "may have been executed" in tool_result(model)["error"]
+    assert (await client.get(f"/v1/runs/{run_id}")).json()["status"] == "succeeded"
+
+
+async def test_a_bad_call_is_returned_before_anyone_is_asked(client, db, queue, servers, run_id):
+    model = ScriptedModel(call("crm__refund", "{"), call("crm__refund", "[]"), say("Sorry"))
+    await Worker(db, queue, model, 30, servers).run_once()
+    assert (await client.get(f"/v1/runs/{run_id}/actions")).json() == []
+
+
+async def test_an_unavailable_server_fails_the_run(client, db, queue, run_id):
+    servers = {"crm": McpServer(url="http://127.0.0.1:9/mcp")}
+    await Worker(db, queue, ScriptedModel(), 30, servers).run_once()
+    run = (await client.get(f"/v1/runs/{run_id}")).json()
+    assert (run["status"], run["error"]) == ("failed", "Tool server is unavailable: crm")

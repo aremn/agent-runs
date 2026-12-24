@@ -1,13 +1,15 @@
 import json
-from collections.abc import Awaitable, Callable
+import logging
 from typing import Any, Protocol
-from uuid import UUID
 
 from openai import AsyncOpenAI
-from pydantic import BaseModel, ConfigDict, ValidationError
-from sqlalchemy import select
 
-from agent_runs.db import Database, File
+from agent_runs.db import ActionStatus
+from agent_runs.queue import Claim, RunQueue
+from agent_runs.telemetry import tracer
+from agent_runs.tools import AgentError, Tools
+
+logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = (
     "Answer the user's question. Use the tools to read the files attached to this session, "
@@ -15,11 +17,11 @@ SYSTEM_PROMPT = (
 )
 MAX_STEPS = 10
 
-Record = Callable[[str, dict[str, Any]], Awaitable[None]]
-
-
-class AgentError(Exception):
-    """The run cannot produce an answer. The text is safe to show to the caller."""
+DECLINED = {"error": "The user declined this action. It was not executed."}
+UNKNOWN = {
+    "error": "The connection was lost during this action. It may have been executed or not. "
+    "Do not repeat it. Tell the user to check."
+}
 
 
 class Model(Protocol):
@@ -37,9 +39,15 @@ class OpenAIModel:
     async def reply(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
     ) -> dict[str, Any]:
-        completion = await self._client.chat.completions.create(
-            model=self._model, messages=messages, tools=tools
-        )
+        with tracer.start_as_current_span(f"chat {self._model}") as span:
+            span.set_attribute("gen_ai.operation.name", "chat")
+            span.set_attribute("gen_ai.request.model", self._model)
+            completion = await self._client.chat.completions.create(
+                model=self._model, messages=messages, tools=tools
+            )
+            if completion.usage:
+                span.set_attribute("gen_ai.usage.input_tokens", completion.usage.prompt_tokens)
+                span.set_attribute("gen_ai.usage.output_tokens", completion.usage.completion_tokens)
         choice = completion.choices[0]
         if choice.finish_reason not in ("stop", "tool_calls"):
             raise AgentError(f"The model stopped early: {choice.finish_reason}")
@@ -48,88 +56,63 @@ class OpenAIModel:
         )
 
 
-class ListFiles(BaseModel):
-    """List the names of the files attached to this session."""
-
-    model_config = ConfigDict(extra="forbid")
-
-
-class ReadFile(BaseModel):
-    """Read one attached file."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    name: str
-
-
-TOOLS: dict[str, type[BaseModel]] = {"list_files": ListFiles, "read_file": ReadFile}
-TOOL_SCHEMAS = [
-    {
-        "type": "function",
-        "function": {
-            "name": name,
-            "description": args.__doc__,
-            "parameters": args.model_json_schema(),
-        },
-    }
-    for name, args in TOOLS.items()
-]
-
-
-class SessionFiles:
-    """Read-only tools, limited to one session. Repeating a run therefore has no side effects."""
-
-    def __init__(self, db: Database, session_id: UUID) -> None:
-        self._db = db
-        self._session_id = session_id
-
-    async def call(self, name: str, arguments: str) -> dict[str, Any]:
-        if name not in TOOLS:
-            return {"error": f"Unknown tool: {name}"}
-        try:
-            args = TOOLS[name].model_validate_json(arguments)
-        except ValidationError as error:
-            return {"error": error.errors(include_url=False, include_context=False)}
-
-        async with self._db() as tx:
-            if isinstance(args, ReadFile):
-                if "\x00" in args.name:  # PostgreSQL rejects it, even in a query
-                    return {"error": "No such file"}
-                content = await tx.scalar(
-                    select(File.content).where(
-                        File.session_id == self._session_id, File.name == args.name
-                    )
-                )
-                if content is None:
-                    return {"error": f"No such file: {args.name}"}
-                return {"content": content}
-            names = await tx.scalars(
-                select(File.name).where(File.session_id == self._session_id).order_by(File.name)
-            )
-            return {"files": list(names)}
-
-
 async def run_agent(
-    model: Model,
-    tools: SessionFiles,
-    history: list[dict[str, Any]],
-    question: str,
-    record: Record,
+    model: Model, tools: Tools, queue: RunQueue, claim: Claim, history: list[dict[str, Any]]
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Return the answer and the new messages that led to it."""
-    new: list[dict[str, Any]] = [{"role": "user", "content": question}]
-    for _ in range(MAX_STEPS):
-        messages = [{"role": "system", "content": SYSTEM_PROMPT}, *history, *new]
-        reply = await model.reply(messages, TOOL_SCHEMAS)
-        new.append(reply)
-        calls = reply.get("tool_calls")
-        if not calls:
+    """Return the answer and the new messages that led to it.
+
+    Every step is saved before the next one, so another worker continues from there.
+    """
+    messages = claim.messages or [{"role": "user", "content": claim.input}]
+    while True:
+        if call := _next_call(messages):
+            result = await _execute(tools, queue, claim, len(messages), call["function"])
+            content = json.dumps(result)
+            messages.append({"role": "tool", "tool_call_id": call["id"], "content": content})
+            await queue.save(claim, messages)
+            continue
+
+        if sum(message["role"] == "assistant" for message in messages) == MAX_STEPS:
+            raise AgentError(f"No answer after {MAX_STEPS} steps")
+        prompt = [{"role": "system", "content": SYSTEM_PROMPT}, *history, *messages]
+        reply = await model.reply(prompt, tools.schemas)
+        messages.append(reply)
+        if not reply.get("tool_calls"):
             if not reply.get("content"):
                 raise AgentError("The model returned an empty answer")
-            return reply["content"], new
-        for call in calls:
-            name, arguments = call["function"]["name"], call["function"]["arguments"]
-            await record("tool_call", {"name": name, "arguments": arguments})
+            return reply["content"], messages
+        await queue.save(claim, messages, calls=[c["function"] for c in reply["tool_calls"]])
+
+
+def _next_call(messages: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The first tool call of the last reply that has no result yet."""
+    last = max(i for i, message in enumerate(messages) if message["role"] != "tool")
+    answered = len(messages) - last - 1
+    calls = messages[last].get("tool_calls") or []
+    return calls[answered] if answered < len(calls) else None
+
+
+async def _execute(
+    tools: Tools, queue: RunQueue, claim: Claim, step: int, function: dict[str, str]
+) -> dict[str, Any]:
+    name, arguments = function["name"], function["arguments"]
+    if error := tools.error_in(name, arguments):
+        return {"error": error}
+    with tracer.start_as_current_span(f"execute_tool {name}") as span:
+        span.set_attribute("gen_ai.operation.name", "execute_tool")
+        span.set_attribute("gen_ai.tool.name", name)
+        if not tools.needs_approval(name):
+            return await tools.call(name, arguments)
+
+        match await queue.start_action(claim, step, name, json.loads(arguments)):
+            case ActionStatus.DECLINED:
+                return DECLINED
+            case ActionStatus.STARTED:  # by a worker that never saved a result
+                return UNKNOWN
+        try:
             result = await tools.call(name, arguments)
-            new.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)})
-    raise AgentError(f"No answer after {MAX_STEPS} steps")
+        except Exception:
+            logger.exception("Run %s lost the result of %s", claim.run_id, name)
+            return UNKNOWN
+        await queue.finish_action(claim, step)
+        return result

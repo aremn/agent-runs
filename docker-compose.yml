@@ -3,6 +3,8 @@ x-app: &app
   env_file: .env
   environment:
     DATABASE_URL: postgresql+asyncpg://agent:agent@db:5432/agent
+    MCP_SERVERS: '{"crm": {"url": "http://crm:9000/mcp", "read_only": ["find_order"]}}'
+    OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
 
 services:
   db:
@@ -35,6 +37,17 @@ services:
     restart: unless-stopped
     depends_on:
       migrate: { condition: service_completed_successfully }
+      crm: { condition: service_started }
+      jaeger: { condition: service_started }
+
+  crm:
+    build: .
+    command: python examples/crm.py
+    environment: { HOST: 0.0.0.0 }
+
+  jaeger:
+    image: jaegertracing/jaeger:2.11.0
+    ports: ["16686:16686"]
 
 volumes:
   data:

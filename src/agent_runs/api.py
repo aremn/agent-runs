@@ -3,20 +3,21 @@ import json
 import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from agent_runs import queue
-from agent_runs.db import Database, Event, File, Run, RunStatus, Session
+from agent_runs import queue, telemetry
+from agent_runs.db import Action, ActionStatus, Database, Event, File, Run, RunStatus, Session
 from agent_runs.settings import ApiSettings
 
 EVENT_POLL_SECONDS = 0.3
@@ -52,6 +53,20 @@ class RunOut(BaseModel):
     error: str | None
 
 
+class ActionOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    run_id: UUID
+    tool: str
+    arguments: dict[str, Any]
+    status: ActionStatus
+
+
+class Decision(BaseModel):
+    approved: bool
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = ApiSettings()
@@ -63,6 +78,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="agent-runs", lifespan=lifespan)
+telemetry.configure("agent-runs-api")
+FastAPIInstrumentor.instrument_app(app, excluded_urls="/health", exclude_spans=["receive", "send"])
 
 
 def get_settings(request: Request) -> ApiSettings:
@@ -162,7 +179,12 @@ async def create_run(
     try:
         async with db.begin() as tx:
             await owned_session(tx, session_id, owner)
-            run = Run(session_id=session_id, idempotency_key=idempotency_key, input=body.input)
+            run = Run(
+                session_id=session_id,
+                idempotency_key=idempotency_key,
+                input=body.input,
+                traceparent=telemetry.current_traceparent(),
+            )
             tx.add(run)
     except IntegrityError:
         async with db() as tx:
@@ -191,6 +213,35 @@ async def cancel_run(run_id: UUID, db: Db, owner: Owner) -> Run:
     async with db.begin() as tx:
         await owned_run(tx, run_id, owner)
         return await queue.cancel(tx, run_id)
+
+
+@app.get("/v1/runs/{run_id}/actions", response_model=list[ActionOut])
+async def list_actions(run_id: UUID, db: Db, owner: Owner) -> list[Action]:
+    """Every call that needed an approval, with the decision."""
+    async with db() as tx:
+        await owned_run(tx, run_id, owner)
+        actions = await tx.scalars(
+            select(Action).where(Action.run_id == run_id).order_by(Action.step)
+        )
+        return list(actions)
+
+
+@app.post("/v1/actions/{action_id}/decision", response_model=ActionOut)
+async def decide_action(action_id: UUID, body: Decision, db: Db, owner: Owner) -> Action:
+    async with db.begin() as tx:
+        action = await tx.scalar(
+            select(Action)
+            .join(Run)
+            .join(Session)
+            .where(Action.id == action_id, Session.owner == owner)
+        )
+        if action is None:
+            raise HTTPException(404, "Action not found")
+        try:
+            await queue.decide(tx, action, body.approved)
+        except queue.NotWaiting:
+            raise HTTPException(409, "This action is not waiting for a decision") from None
+        return action
 
 
 @app.get("/v1/runs/{run_id}/events")

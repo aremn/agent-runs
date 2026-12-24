@@ -102,6 +102,20 @@ async def test_late_worker_cannot_overwrite_the_new_owner(db, queue):
     assert (await load(db, run)).output == "current"
 
 
+async def test_another_worker_continues_from_the_last_saved_step(db, queue):
+    run = await add_run(db)
+    claim = await queue.claim()
+    question = {"role": "user", "content": "Question"}
+    result = {"role": "tool", "tool_call_id": "call_1", "content": "{}"}
+    await queue.save(claim, [question, call("list_files"), result])
+    await expire_lease(db, run)
+
+    model = ScriptedModel(say("Done"))
+    await Worker(db, queue, model, 30).run_once()
+    assert [m["role"] for m in model.requests[0]] == ["system", "user", "assistant", "tool"]
+    assert (await load(db, run)).output == "Done"
+
+
 async def test_run_fails_after_the_last_attempt(db, queue):
     run = await add_run(db)
     for _ in range(2):

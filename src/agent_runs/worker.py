@@ -1,23 +1,32 @@
 import asyncio
 import logging
-from functools import partial
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from agent_runs.agent import AgentError, Model, OpenAIModel, SessionFiles, run_agent
+from agent_runs import telemetry
+from agent_runs.agent import Model, OpenAIModel, run_agent
 from agent_runs.db import Database, Message
 from agent_runs.queue import Claim, LeaseLost, RunQueue
-from agent_runs.settings import WorkerSettings
+from agent_runs.settings import McpServer, WorkerSettings
+from agent_runs.tools import AgentError, Tools
 
 logger = logging.getLogger(__name__)
 
 
 class Worker:
-    def __init__(self, db: Database, queue: RunQueue, model: Model, lease_seconds: float) -> None:
+    def __init__(
+        self,
+        db: Database,
+        queue: RunQueue,
+        model: Model,
+        lease_seconds: float,
+        servers: dict[str, McpServer] | None = None,
+    ) -> None:
         self._db = db
         self._queue = queue
         self._model = model
+        self._servers = servers or {}
         self._heartbeat_seconds = lease_seconds / 3
 
     async def run_once(self) -> bool:
@@ -29,10 +38,14 @@ class Worker:
             async with asyncio.TaskGroup() as group:
                 # A lost lease raises in the heartbeat, which cancels the model call.
                 heartbeat = group.create_task(self._heartbeat(claim))
-                await self._execute(claim)
+                context = telemetry.continue_trace(claim.traceparent)
+                with telemetry.tracer.start_as_current_span("agent run", context) as span:
+                    span.set_attribute("agent_runs.run_id", str(claim.run_id))
+                    span.set_attribute("agent_runs.attempt", claim.attempt)
+                    await self._execute(claim)
                 heartbeat.cancel()
         except* LeaseLost:
-            logger.info("Run %s was cancelled or taken over", claim.run_id)
+            logger.info("Run %s no longer belongs to this worker", claim.run_id)
         return True
 
     async def _execute(self, claim: Claim) -> None:
@@ -43,13 +56,10 @@ class Worker:
                     .where(Message.session_id == claim.session_id)
                     .order_by(Message.id)
                 )
-            output, messages = await run_agent(
-                self._model,
-                SessionFiles(self._db, claim.session_id),
-                list(history),
-                claim.input,
-                partial(self._queue.record, claim),
-            )
+            async with Tools(self._db, claim.session_id, self._servers) as tools:
+                output, messages = await run_agent(
+                    self._model, tools, self._queue, claim, list(history)
+                )
         except LeaseLost:
             raise
         except AgentError as error:
@@ -71,7 +81,7 @@ async def serve(settings: WorkerSettings) -> None:
     db = async_sessionmaker(engine, expire_on_commit=False)
     queue = RunQueue(db, lease_seconds=settings.lease_seconds, max_attempts=settings.max_attempts)
     model = OpenAIModel(settings.openai_api_key, settings.openai_model)
-    worker = Worker(db, queue, model, settings.lease_seconds)
+    worker = Worker(db, queue, model, settings.lease_seconds, settings.mcp_servers)
     try:
         while True:
             if not await worker.run_once():
@@ -82,4 +92,5 @@ async def serve(settings: WorkerSettings) -> None:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
+    telemetry.configure("agent-runs-worker")
     asyncio.run(serve(WorkerSettings()))

@@ -3,21 +3,34 @@
 A worker owns a run while its lease is valid. If the worker dies, the lease expires and
 another worker claims the run with a higher attempt number. Every write checks that number
 under a row lock, so a worker that was only slow cannot overwrite the new owner's result.
+
+A tool call that may change something is an action. The run waits, without a worker, until a
+person decides. An approved action is marked as started before the call and is never started
+twice: if its worker dies, nobody can know whether the call went through.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import Select, and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from agent_runs.db import Database, Event, Message, Run, RunStatus
+from agent_runs.db import Action, ActionStatus, Database, Event, Message, Run, RunStatus
 
 
 class LeaseLost(Exception):
-    """The run was cancelled or claimed by another worker."""
+    """This worker no longer owns the run: it was cancelled, taken over or put aside."""
+
+
+class ApprovalNeeded(LeaseLost):
+    """The run was put aside until a person decides."""
+
+
+class NotWaiting(Exception):
+    """The action was already decided, or its run was cancelled."""
 
 
 @dataclass(frozen=True)
@@ -26,6 +39,8 @@ class Claim:
     session_id: UUID
     attempt: int
     input: str
+    messages: list[dict[str, Any]]
+    traceparent: str | None
 
 
 class RunQueue:
@@ -52,24 +67,64 @@ class RunQueue:
                 )
                 if run is None:
                     return None
-                if run.attempt >= self._max_attempts:
+                if run.status == RunStatus.RUNNING:
+                    run.crashes += 1
+                if run.crashes >= self._max_attempts:
                     _finish(tx, run, RunStatus.FAILED, error="Worker stopped on every attempt")
                     continue
                 run.status = RunStatus.RUNNING
                 run.attempt += 1
                 run.lease_until = func.now() + self._lease
                 tx.add(Event(run_id=run.id, type="started", data={"attempt": run.attempt}))
-                return Claim(run.id, run.session_id, run.attempt, run.input)
+                return Claim(
+                    run.id,
+                    run.session_id,
+                    run.attempt,
+                    run.input,
+                    list(run.messages),
+                    run.traceparent,
+                )
 
     async def renew(self, claim: Claim) -> None:
         async with self._db.begin() as tx:
             run = await _owned(tx, claim)
             run.lease_until = func.now() + self._lease
 
-    async def record(self, claim: Claim, type: str, data: dict[str, Any]) -> None:
+    async def save(
+        self, claim: Claim, messages: list[dict[str, Any]], calls: Sequence[dict[str, str]] = ()
+    ) -> None:
+        """Save the conversation so far, and announce the tool calls the model asked for."""
+        async with self._db.begin() as tx:
+            run = await _owned(tx, claim)
+            run.messages = list(messages)
+            for call in calls:
+                data = {"name": call["name"], "arguments": call["arguments"]}
+                tx.add(Event(run_id=run.id, type="tool_call", data=data))
+
+    async def start_action(
+        self, claim: Claim, step: int, tool: str, arguments: dict[str, Any]
+    ) -> ActionStatus:
+        """Return the status before this call. Only APPROVED allows the caller to execute it."""
+        async with self._db.begin() as tx:
+            run = await _owned(tx, claim)
+            action = await tx.scalar(_action(claim, step))
+            if action is not None:
+                status = ActionStatus(action.status)
+                if status == ActionStatus.APPROVED:
+                    action.status = ActionStatus.STARTED
+                return status
+            action = Action(id=uuid4(), run_id=run.id, step=step, tool=tool, arguments=arguments)
+            tx.add(action)
+            run.status, run.lease_until = RunStatus.WAITING, None
+            data = {"action_id": str(action.id), "tool": tool, "arguments": arguments}
+            tx.add(Event(run_id=run.id, type="approval_needed", data=data))
+        raise ApprovalNeeded
+
+    async def finish_action(self, claim: Claim, step: int) -> None:
         async with self._db.begin() as tx:
             await _owned(tx, claim)
-            tx.add(Event(run_id=claim.run_id, type=type, data=data))
+            action = (await tx.scalars(_action(claim, step))).one()
+            action.status = ActionStatus.FINISHED
 
     async def succeed(self, claim: Claim, output: str, messages: list[dict[str, Any]]) -> None:
         """Save the answer and the conversation together, or neither."""
@@ -88,6 +143,22 @@ async def cancel(tx: AsyncSession, run_id: UUID) -> Run:
     if RunStatus(run.status).is_active:
         _finish(tx, run, RunStatus.CANCELLED)
     return run
+
+
+async def decide(tx: AsyncSession, action: Action, approved: bool) -> None:
+    """Record a person's decision and put the run back in the queue."""
+    run = await tx.get_one(Run, action.run_id, with_for_update=True, populate_existing=True)
+    await tx.refresh(action)
+    if run.status != RunStatus.WAITING or action.status != ActionStatus.WAITING:
+        raise NotWaiting
+    action.status = ActionStatus.APPROVED if approved else ActionStatus.DECLINED
+    action.decided_at = func.now()
+    run.status = RunStatus.QUEUED
+    tx.add(Event(run_id=run.id, type=action.status, data={"action_id": str(action.id)}))
+
+
+def _action(claim: Claim, step: int) -> Select[tuple[Action]]:
+    return select(Action).where(Action.run_id == claim.run_id, Action.step == step)
 
 
 async def _owned(tx: AsyncSession, claim: Claim) -> Run:

@@ -14,17 +14,30 @@ Database = async_sessionmaker[AsyncSession]
 class RunStatus(StrEnum):
     QUEUED = "queued"
     RUNNING = "running"
+    WAITING = "waiting"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     CANCELLED = "cancelled"
 
     @property
     def is_active(self) -> bool:
-        return self in (RunStatus.QUEUED, RunStatus.RUNNING)
+        return self in (RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.WAITING)
+
+
+class ActionStatus(StrEnum):
+    WAITING = "waiting"
+    APPROVED = "approved"
+    DECLINED = "declined"
+    STARTED = "started"
+    FINISHED = "finished"
 
 
 class Base(DeclarativeBase):
-    type_annotation_map = {datetime: DateTime(timezone=True), dict[str, Any]: JSONB}
+    type_annotation_map = {
+        datetime: DateTime(timezone=True),
+        dict[str, Any]: JSONB,
+        list[dict[str, Any]]: JSONB,
+    }
 
 
 class Session(Base):
@@ -63,7 +76,7 @@ class Run(Base):
             "uq_runs_active_session",
             "session_id",
             unique=True,
-            postgresql_where=text("status IN ('queued', 'running')"),
+            postgresql_where=text("status IN ('queued', 'running', 'waiting')"),
         ),
         Index("ix_runs_queue", "status", "created_at"),
     )
@@ -75,10 +88,30 @@ class Run(Base):
     input: Mapped[str]
     output: Mapped[str | None]
     error: Mapped[str | None]
+    # The conversation so far. It moves to the session when the run succeeds.
+    messages: Mapped[list[dict[str, Any]]] = mapped_column(default=list)
+    traceparent: Mapped[str | None]
     # The attempt number doubles as a fencing token: see queue.py.
     attempt: Mapped[int] = mapped_column(default=0)
+    crashes: Mapped[int] = mapped_column(default=0)
     lease_until: Mapped[datetime | None]
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class Action(Base):
+    """A tool call that may change something, and what a person decided about it."""
+
+    __tablename__ = "actions"
+    __table_args__ = (UniqueConstraint("run_id", "step"),)
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    run_id: Mapped[UUID] = mapped_column(ForeignKey("runs.id"))
+    step: Mapped[int]  # position of the call's result in Run.messages
+    tool: Mapped[str]
+    arguments: Mapped[dict[str, Any]]
+    status: Mapped[str] = mapped_column(default=ActionStatus.WAITING)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    decided_at: Mapped[datetime | None]
 
 
 class Event(Base):

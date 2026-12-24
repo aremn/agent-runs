@@ -3,7 +3,8 @@
 [![CI](https://github.com/aremn/agent-runs/actions/workflows/ci.yml/badge.svg)](https://github.com/aremn/agent-runs/actions/workflows/ci.yml)
 
 A FastAPI service that runs an LLM agent in the background and keeps the result when things go
-wrong: a client retries, a worker dies, or a user cancels halfway.
+wrong: a client retries, a worker dies, or a user cancels halfway. The agent uses tools from MCP
+servers, and a call that changes something waits until a person approves it.
 
 An agent run takes seconds or minutes, which is too long for one HTTP request. The API only
 queues the run. A separate worker executes it, and the client follows progress over server-sent
@@ -15,6 +16,8 @@ flowchart LR
     API -->|queue| DB[(PostgreSQL)]
     Worker -->|claim, renew lease| DB
     Worker --> Model[Model API]
+    Worker -->|tools| MCP[MCP servers]
+    Client -->|approve or decline| API
     Worker -->|events, answer| DB
     DB -->|SSE| API --> Client
 ```
@@ -25,9 +28,11 @@ flowchart LR
 | --- | --- |
 | The client retries a request | The same `Idempotency-Key` returns the original run. |
 | Two runs start in one session | A partial unique index allows one active run. The second gets 409. |
-| A worker dies | Its lease expires and another worker claims the run, up to `MAX_ATTEMPTS`. |
+| A worker dies | Its lease expires and another worker continues from the last saved step, up to `MAX_ATTEMPTS`. |
+| A worker dies during a refund | The call is not repeated. The model is told that the outcome is unknown. |
+| The agent wants to change something | The run waits without a worker until its owner approves or declines. |
 | A slow worker returns after losing its lease | Its attempt number is stale, so its writes are rejected. |
-| A run fails halfway | The answer and the messages are saved in one transaction, or not at all. |
+| A run fails halfway | The session gets the answer and all messages in one transaction, or nothing. |
 | The client disconnects | It reconnects with `Last-Event-ID` and gets the events it missed. |
 | A user cancels | The worker notices at its next heartbeat or write and stops the model call. |
 | A caller guesses another owner's id | Every lookup is scoped to the API key's owner and returns 404. |
@@ -54,10 +59,50 @@ curl -N localhost:8000/v1/runs/$RUN/events -H "$AUTH"
 
 API documentation is at `localhost:8000/docs`.
 
+## Tools that change something
+
+Tools come from MCP servers listed in `MCP_SERVERS`. The operator names the tools that only read.
+Every other tool needs an approval, whatever the server says about itself.
+
+Docker Compose starts [a small CRM server](examples/crm.py) to try it with:
+
+```bash
+RUN=$(curl -s -X POST localhost:8000/v1/sessions/$SESSION/runs -H "$AUTH" \
+  -H "Idempotency-Key: refund" -H "Content-Type: application/json" \
+  -d '{"input": "Refund 20 EUR of order A-1001."}' | jq -r .id)
+curl -s localhost:8000/v1/runs/$RUN/actions -H "$AUTH"    # once the run is "waiting"
+curl -X POST localhost:8000/v1/actions/ACTION_ID/decision -H "$AUTH" \
+  -H "Content-Type: application/json" -d '{"approved": true}'
+```
+
+An approved action is marked as started before the call. If the worker is killed after that, the
+next one sees the mark and cannot know whether the refund happened, so it does not try again. In a
+live check with `gemini-3.5-flash` the worker was killed right after the refund. The demo CRM
+recorded one refund, and the agent looked the order up and reported the correct balance.
+
+## Traces
+
+One OpenTelemetry trace covers the request, the wait for a person and every worker that touched the
+run. Spans hold model names, token counts and tool names, never prompts or arguments. Compose
+starts Jaeger at `localhost:16686`. This is a real run, shortened:
+
+```text
+POST /v1/sessions/{session_id}/runs              11 ms
+  agent run (attempt 1)                        3405 ms
+    chat gemini-3.5-flash                      1588 ms   295 tokens in, 35 out
+    execute_tool crm__find_order                148 ms
+    chat gemini-3.5-flash                      1541 ms   643 tokens in, 32 out
+    execute_tool crm__refund_order               10 ms   approval requested
+  agent run (attempt 2)                        7834 ms
+    execute_tool crm__refund_order             6051 ms   approved
+    chat gemini-3.5-flash                      1733 ms   860 tokens in, 41 out
+```
+
 ## Tests
 
 The tests use a real PostgreSQL, because the guarantees above come from its locks and
-constraints. The model is scripted, so no API key is needed.
+constraints. Tool calls go to a real MCP server over HTTP. The model is scripted, so no API key is
+needed.
 
 ```bash
 export TEST_DATABASE_URL=postgresql+asyncpg://agent:agent@localhost:5432/agent_test
@@ -96,8 +141,11 @@ evalgate run evals/suite.yaml --trials 5 --out runs/new.json -- python evals/age
 
 ## Limits
 
-- **At least once, not exactly once.** A run can call the model again after a worker dies. This
-  is safe here because the tools only read. A tool with side effects needs its own idempotency key.
+- **Model calls and reading tools run at least once.** A worker that dies before it saves a step
+  repeats it. Actions run at most once, so after a crash a person may have to check one.
+- **A failed run leaves no messages in the session**, so the next run does not know about actions
+  it made. They stay visible in `/v1/runs/{id}/actions`.
+- **A waiting run waits forever** and holds its session. Decline or cancel it to continue.
 - **Events are polled** from the database every 0.3 seconds per connected client. `LISTEN/NOTIFY`
   would be the next step for many clients.
 - **The full history goes to the model.** Long sessions will reach the context limit.
