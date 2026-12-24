@@ -123,7 +123,12 @@ async def test_late_worker_cannot_overwrite_the_new_owner(db, queue):
     current = await queue.claim()
     assert (late.attempt, current.attempt) == (1, 2)
 
-    for write in (queue.renew(late), queue.succeed(late, "late", []), queue.fail(late, "late")):
+    for write in (
+        queue.renew(late),
+        queue.save(late, [say("late")]),
+        queue.succeed(late, "late", []),
+        queue.fail(late, "late"),
+    ):
         with pytest.raises(LeaseLost):
             await write
     await queue.succeed(current, "current", [])
