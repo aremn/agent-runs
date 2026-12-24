@@ -8,6 +8,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from sqlalchemy import select, update
+from sqlalchemy.exc import DBAPIError
 
 from agent_runs import telemetry
 from agent_runs.db import Event, File, Message, Run, RunStatus, Session
@@ -81,6 +82,17 @@ async def test_bad_tool_calls_go_back_to_the_model(db, queue):
     assert "error" in json.loads(model.requests[1][-1]["content"])
     assert json.loads(model.requests[2][-1]["content"]) == {"error": "Unknown tool: delete_file"}
     assert (await load(db, run)).status == "succeeded"
+
+
+async def test_a_lost_database_connection_does_not_fail_the_run(db, queue, monkeypatch):
+    async def disconnect(*_):
+        raise DBAPIError("COMMIT", None, OSError("reset"), connection_invalidated=True)
+
+    run = await add_run(db)
+    monkeypatch.setattr(queue, "succeed", disconnect)
+    with pytest.raises(ExceptionGroup):
+        await Worker(db, queue, ScriptedModel(say("Done")), 30).run_once()
+    assert (await load(db, run)).status == "running"
 
 
 async def test_failure_hides_details_and_saves_no_messages(db, queue):

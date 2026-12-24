@@ -3,6 +3,7 @@ import logging
 import signal
 
 from sqlalchemy import select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from agent_runs import telemetry
@@ -66,7 +67,9 @@ class Worker:
             raise
         except AgentError as error:
             await self._queue.fail(claim, str(error))
-        except Exception:
+        except Exception as error:
+            if isinstance(error, DBAPIError) and error.connection_invalidated:
+                raise  # the lease ends and the run goes on from its last saved step
             logger.exception("Run %s failed", claim.run_id)
             await self._queue.fail(claim, "Internal error")
 
