@@ -1,0 +1,217 @@
+import asyncio
+import json
+import secrets
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, UploadFile
+from fastapi.responses import StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select, text
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+from agent_runs import queue
+from agent_runs.db import Database, Event, File, Run, RunStatus, Session
+from agent_runs.settings import ApiSettings
+
+EVENT_POLL_SECONDS = 0.3
+
+
+class SessionOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+
+
+class FileOut(BaseModel):
+    name: str
+
+
+class RunIn(BaseModel):
+    input: str = Field(min_length=1, max_length=20_000)
+
+
+class RunOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    session_id: UUID
+    status: RunStatus
+    output: str | None
+    error: str | None
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    settings = ApiSettings()
+    engine = create_async_engine(settings.database_url)
+    app.state.settings = settings
+    app.state.db = async_sessionmaker(engine, expire_on_commit=False)
+    yield
+    await engine.dispose()
+
+
+app = FastAPI(title="agent-runs", lifespan=lifespan)
+
+
+def get_settings(request: Request) -> ApiSettings:
+    return request.app.state.settings
+
+
+def get_db(request: Request) -> Database:
+    return request.app.state.db
+
+
+def get_owner(
+    credentials: Annotated[HTTPAuthorizationCredentials, Depends(HTTPBearer())],
+    settings: Annotated[ApiSettings, Depends(get_settings)],
+) -> str:
+    given = credentials.credentials.encode()
+    for key, owner in settings.api_keys.items():
+        if secrets.compare_digest(given, key.encode()):
+            return owner
+    raise HTTPException(401, "Invalid API key")
+
+
+Db = Annotated[Database, Depends(get_db)]
+Owner = Annotated[str, Depends(get_owner)]
+
+
+async def owned_session(tx: AsyncSession, session_id: UUID, owner: str) -> Session:
+    session = await tx.get(Session, session_id)
+    if session is None or session.owner != owner:
+        raise HTTPException(404, "Session not found")
+    return session
+
+
+async def owned_run(tx: AsyncSession, run_id: UUID, owner: str) -> Run:
+    run = await tx.scalar(select(Run).join(Session).where(Run.id == run_id, Session.owner == owner))
+    if run is None:
+        raise HTTPException(404, "Run not found")
+    return run
+
+
+@app.get("/health")
+async def health(db: Db) -> dict[str, str]:
+    async with db() as tx:
+        await tx.execute(text("SELECT 1"))
+    return {"status": "ok"}
+
+
+@app.post("/v1/sessions", status_code=201, response_model=SessionOut)
+async def create_session(db: Db, owner: Owner) -> Session:
+    async with db.begin() as tx:
+        session = Session(owner=owner)
+        tx.add(session)
+    return session
+
+
+@app.post("/v1/sessions/{session_id}/files", status_code=201)
+async def upload_file(
+    session_id: UUID,
+    file: UploadFile,
+    db: Db,
+    owner: Owner,
+    settings: Annotated[ApiSettings, Depends(get_settings)],
+) -> FileOut:
+    """Attach a UTF-8 text file. Uploading the same name again replaces the content."""
+    raw = await file.read(settings.max_file_bytes + 1)
+    if len(raw) > settings.max_file_bytes:
+        raise HTTPException(413, "File is too large")
+    try:
+        content = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise HTTPException(415, "Only UTF-8 text files are supported") from None
+    if "\x00" in content:
+        raise HTTPException(415, "Only UTF-8 text files are supported")
+    if not file.filename:
+        raise HTTPException(422, "File name is missing")
+    async with db.begin() as tx:
+        await owned_session(tx, session_id, owner)
+        await tx.execute(
+            insert(File)
+            .values(session_id=session_id, name=file.filename, content=content)
+            .on_conflict_do_update(
+                index_elements=[File.session_id, File.name], set_={"content": content}
+            )
+        )
+    return FileOut(name=file.filename)
+
+
+@app.post("/v1/sessions/{session_id}/runs", status_code=202, response_model=RunOut)
+async def create_run(
+    session_id: UUID,
+    body: RunIn,
+    response: Response,
+    db: Db,
+    owner: Owner,
+    idempotency_key: Annotated[str, Header(min_length=1, max_length=200)],
+) -> Run:
+    """Queue a run. Retrying with the same Idempotency-Key returns the original run."""
+    try:
+        async with db.begin() as tx:
+            await owned_session(tx, session_id, owner)
+            run = Run(session_id=session_id, idempotency_key=idempotency_key, input=body.input)
+            tx.add(run)
+    except IntegrityError:
+        async with db() as tx:
+            existing = await tx.scalar(
+                select(Run).where(
+                    Run.session_id == session_id, Run.idempotency_key == idempotency_key
+                )
+            )
+        if existing is None:
+            raise HTTPException(409, "This session already has an active run") from None
+        if existing.input != body.input:
+            raise HTTPException(422, "Idempotency-Key was used with another input") from None
+        response.status_code = 200
+        return existing
+    return run
+
+
+@app.get("/v1/runs/{run_id}", response_model=RunOut)
+async def get_run(run_id: UUID, db: Db, owner: Owner) -> Run:
+    async with db() as tx:
+        return await owned_run(tx, run_id, owner)
+
+
+@app.post("/v1/runs/{run_id}/cancel", response_model=RunOut)
+async def cancel_run(run_id: UUID, db: Db, owner: Owner) -> Run:
+    async with db.begin() as tx:
+        await owned_run(tx, run_id, owner)
+        return await queue.cancel(tx, run_id)
+
+
+@app.get("/v1/runs/{run_id}/events")
+async def stream_events(
+    run_id: UUID,
+    db: Db,
+    owner: Owner,
+    last_event_id: Annotated[int, Header()] = 0,
+) -> StreamingResponse:
+    """Server-sent events. A client that reconnects with Last-Event-ID misses nothing."""
+    async with db() as tx:
+        await owned_run(tx, run_id, owner)
+    return StreamingResponse(_events(db, run_id, last_event_id), media_type="text/event-stream")
+
+
+async def _events(db: Database, run_id: UUID, last_id: int) -> AsyncIterator[str]:
+    while True:
+        async with db() as tx:
+            # Read the status first: the final event commits together with the final status.
+            status = await tx.scalar(select(Run.status).where(Run.id == run_id))
+            events = await tx.scalars(
+                select(Event).where(Event.run_id == run_id, Event.id > last_id).order_by(Event.id)
+            )
+            batch = list(events)
+        for event in batch:
+            last_id = event.id
+            yield f"id: {event.id}\nevent: {event.type}\ndata: {json.dumps(event.data)}\n\n"
+        if not RunStatus(status).is_active:
+            return
+        await asyncio.sleep(EVENT_POLL_SECONDS)
