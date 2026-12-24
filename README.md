@@ -47,6 +47,8 @@ cp .env.example .env    # set API_KEYS, OPENAI_API_KEY and OPENAI_MODEL
 docker compose up --build
 ```
 
+Gemini and other models with an OpenAI-compatible API also need `OPENAI_BASE_URL` in `.env`.
+
 ```bash
 AUTH="Authorization: Bearer replace-me"
 SESSION=$(curl -s -X POST localhost:8000/v1/sessions -H "$AUTH" | jq -r .id)
@@ -129,8 +131,8 @@ Every question was asked five times, on 24 December 2026:
 The last row is the useful one. The cheaper prompt still gives fluent answers, but the agent reads
 the contract, skips the amendment and calculates with the old price. All of its errors are in the
 three questions that depend on that. evalgate calls this `inconclusive` and not `regression`,
-because three changed cases out of 24 are too few for its test. It still blocks the change, and the
-report names the cases.
+because three changed cases out of 24 are too few for its test. The comparison still exits with
+an error, and the report names the cases.
 
 I wrote the questions, so this measures known traps and not general quality.
 
