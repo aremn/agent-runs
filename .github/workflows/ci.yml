@@ -37,15 +37,14 @@ jobs:
 
   smoke:
     runs-on: ubuntu-latest
+    env:
+      COMPOSE_FILE: docker-compose.yml:tests/smoke/compose.yml
     steps:
       - uses: actions/checkout@v4
-      - run: |
-          cp .env.example .env
-          docker compose up --build --detach api crm jaeger
-          curl --fail --retry 20 --retry-all-errors --retry-delay 1 localhost:8000/health
-          docker compose exec -T crm python -c "
-          import asyncio, mcp
-          async def main():
-              async with mcp.Client('http://crm:9000/mcp') as client:
-                  print(await client.call_tool('find_order', {'order_id': 'A-1001'}))
-          asyncio.run(main())"
+      - run: cp .env.example .env
+      - run: docker compose up --build --detach
+      - run: curl --fail --retry 20 --retry-all-errors --retry-delay 1 localhost:8000/health
+      - name: A refund is approved, and the worker is stopped before the answer
+        run: python3 tests/smoke/check.py
+      - if: failure()
+        run: docker compose logs

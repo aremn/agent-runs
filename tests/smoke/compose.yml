@@ -1,0 +1,14 @@
+# On top of docker-compose.yml: the whole stack with a scripted model.
+services:
+  model:
+    image: python:3.13-slim
+    command: python /model.py
+    volumes: ["./tests/smoke/model.py:/model.py:ro"]
+
+  worker:
+    environment:
+      OPENAI_BASE_URL: http://model:8080/v1
+      OPENAI_API_KEY: none
+      OPENAI_MODEL: scripted
+    depends_on:
+      model: { condition: service_started }
