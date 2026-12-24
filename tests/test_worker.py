@@ -50,6 +50,15 @@ async def test_run_reads_a_file_and_keeps_the_conversation(db, queue):
     assert roles == ["system", "user", "assistant", "tool", "assistant", "user"]
 
 
+async def test_the_model_sees_other_alphabets_unescaped(db, queue):
+    run = await add_run(db)
+    async with db.begin() as tx:
+        tx.add(File(session_id=run.session_id, name="lease.txt", content="Договор аренды"))
+    model = ScriptedModel(call("read_file", '{"name": "lease.txt"}'), say("Done"))
+    await Worker(db, queue, model, 30).run_once()
+    assert model.requests[1][-1]["content"] == '{"content": "Договор аренды"}'
+
+
 async def test_tools_cannot_read_another_session(db, queue):
     other = await add_run(db, text="Other")
     async with db.begin() as tx:

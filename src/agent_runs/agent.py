@@ -68,7 +68,8 @@ async def run_agent(
         if call := _next_call(messages):
             seen = _calls_with_results([*history, *messages])
             result = await _execute(tools, queue, claim, len(messages), call["function"], seen)
-            content = json.dumps(result)
+            # Escaped as \uXXXX, Russian text costs the model several times more tokens.
+            content = json.dumps(result, ensure_ascii=False)
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": content})
             await queue.save(claim, messages)
             continue
