@@ -104,14 +104,17 @@ POST /v1/sessions/{session_id}/runs              11 ms
 
 The tests use a real PostgreSQL, because the guarantees above come from its locks and
 constraints. Tool calls go to a real MCP server over HTTP. The model is scripted, so no API key is
-needed.
+needed. Compose keeps its database private. Start a separate database for pytest, which
+deletes all rows in it.
 
 ```bash
-export TEST_DATABASE_URL=postgresql+asyncpg://agent:agent@localhost:5432/agent_test
-uv run pytest
+db=$(docker run -d --rm -p 127.0.0.1:55432:5432 \
+  -e POSTGRES_USER=agent -e POSTGRES_PASSWORD=agent -e POSTGRES_DB=agent_test postgres:17) &&
+docker exec "$db" timeout 30 sh -c 'until pg_isready -q -h 127.0.0.1 -U agent -d agent_test; do sleep 1; done' &&
+TEST_DATABASE_URL=postgresql+asyncpg://agent:agent@127.0.0.1:55432/agent_test uv run pytest
 ```
 
-The tests delete all rows in that database.
+Run `docker stop "$db"` in the same shell to remove the test database.
 
 CI also starts the whole stack in the containers, approves a refund there and stops the worker
 before the answer: the refund must happen once and the run must still finish.
