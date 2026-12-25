@@ -9,6 +9,7 @@ import pytest
 import uvicorn
 from conftest import ScriptedModel, call, say
 from mcp.server import MCPServer
+from opentelemetry.trace import StatusCode
 from sqlalchemy import func, select, update
 
 from agent_runs.agent import MAX_STEPS
@@ -129,6 +130,18 @@ async def test_an_action_waits_for_approval_and_runs_once(client, db, queue, ser
     async with db() as tx:
         roles = [m["role"] for m in await tx.scalars(select(Message.body).order_by(Message.id))]
     assert roles == ["user", "assistant", "tool", "assistant"]
+
+
+async def test_waiting_for_approval_is_not_a_trace_error(
+    client, db, queue, servers, run_id, span_exporter
+):
+    await Worker(db, queue, ScriptedModel(REFUND), 30, servers).run_once()
+    assert (await client.get(f"/v1/runs/{run_id}")).json()["status"] == "waiting"
+    spans = span_exporter.get_finished_spans()
+    assert {span.name for span in spans} == {"agent run", "execute_tool crm__refund"}
+    for span in spans:
+        assert span.status.status_code != StatusCode.ERROR
+        assert "error.type" not in span.attributes
 
 
 async def test_errors_keep_their_meaning_with_a_tool_server(

@@ -16,6 +16,8 @@ from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.trace import Span, StatusCode
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
+from agent_runs.queue import ApprovalNeeded
+
 tracer = trace.get_tracer("agent_runs")
 
 
@@ -36,6 +38,8 @@ def span(name: str, context: Context | None = None) -> Iterator[Span]:
     ) as current:
         try:
             yield current
+        except ApprovalNeeded:
+            raise
         except Exception as error:
             current.set_attribute("error.type", type(error).__name__)
             current.set_status(StatusCode.ERROR)

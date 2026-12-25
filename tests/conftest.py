@@ -6,10 +6,14 @@ from typing import Any
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from agent_runs import telemetry
 from agent_runs.api import app
 from agent_runs.db import Database
 from agent_runs.queue import RunQueue
@@ -59,6 +63,15 @@ async def db(database_url: str) -> AsyncIterator[Database]:
         await connection.execute(text("TRUNCATE sessions CASCADE"))
     yield async_sessionmaker(engine, expire_on_commit=False)
     await engine.dispose()
+
+
+@pytest.fixture
+def span_exporter(monkeypatch) -> InMemorySpanExporter:
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(telemetry, "tracer", provider.get_tracer("test"))
+    return exporter
 
 
 @pytest.fixture

@@ -4,9 +4,7 @@ import signal
 
 import pytest
 from conftest import ScriptedModel, call, say
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import StatusCode
 from sqlalchemy import select, update
 from sqlalchemy.exc import DBAPIError
 
@@ -231,13 +229,10 @@ async def test_an_answer_that_cannot_be_stored_fails_the_run_and_not_the_worker(
     assert (await load(db, run)).status == RunStatus.FAILED
 
 
-def test_a_failed_span_does_not_repeat_the_error_message(monkeypatch):
-    exporter = InMemorySpanExporter()
-    provider = TracerProvider()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    monkeypatch.setattr(telemetry, "tracer", provider.get_tracer("test"))
+def test_a_failed_span_does_not_repeat_the_error_message(span_exporter):
     with pytest.raises(ValueError), telemetry.span("chat"):
         raise ValueError("bad request: <the whole prompt>")
-    [span] = exporter.get_finished_spans()
+    [span] = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
     assert span.attributes["error.type"] == "ValueError"
     assert "prompt" not in span.to_json()
