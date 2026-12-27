@@ -32,8 +32,8 @@ class Model(Protocol):
 
 
 class OpenAIModel:
-    def __init__(self, api_key: str, model: str) -> None:
-        self._client = AsyncOpenAI(api_key=api_key)
+    def __init__(self, api_key: str, model: str, *, base_url: str | None = None) -> None:
+        self._client = AsyncOpenAI(api_key=api_key, base_url=base_url or None)
         self._model = model
 
     async def reply(

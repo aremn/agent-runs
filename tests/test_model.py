@@ -6,11 +6,36 @@ import httpx
 import pytest
 from openai import AsyncOpenAI
 
+from agent_runs import worker
 from agent_runs.agent import OpenAIModel
+from agent_runs.settings import WorkerSettings
 from agent_runs.tools import AgentError
 
 TOOLS = [{"type": "function", "function": {"name": "list_files", "parameters": {}}}]
 QUESTION = [{"role": "user", "content": "Which files are there?"}]
+
+
+@pytest.mark.parametrize("override", [None, "http://model:8080/v1"])
+async def test_worker_uses_base_url_from_dotenv_or_environment(tmp_path, monkeypatch, override):
+    url = "https://provider.example/v1"
+    config = tmp_path / "worker.env"
+    config.write_text(f"OPENAI_BASE_URL={url}\n")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    if override:
+        monkeypatch.setenv("OPENAI_BASE_URL", override)
+
+    async def check_client(instance, poll_seconds):
+        async with instance._model._client as client:
+            assert str(client.base_url) == f"{override or url}/"
+
+    monkeypatch.setattr(worker, "run_until_sigterm", check_client)
+    settings = WorkerSettings(
+        _env_file=config,
+        database_url="postgresql+asyncpg://localhost/test",
+        openai_api_key="key",
+        openai_model="m",
+    )
+    await worker.serve(settings)
 
 
 def model(requests, message, finish_reason):

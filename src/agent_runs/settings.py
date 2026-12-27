@@ -26,6 +26,7 @@ class ApiSettings(DatabaseSettings):
 class WorkerSettings(DatabaseSettings):
     openai_api_key: str
     openai_model: str
+    openai_base_url: str | None = None
     mcp_servers: dict[Annotated[str, Field(pattern=r"^[a-z0-9]{1,20}$")], McpServer] = {}
     lease_seconds: float = 30
     max_attempts: int = 3

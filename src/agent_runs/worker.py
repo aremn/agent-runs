@@ -94,7 +94,9 @@ async def serve(settings: WorkerSettings) -> None:
     engine = create_async_engine(settings.database_url)
     db = async_sessionmaker(engine, expire_on_commit=False)
     queue = RunQueue(db, lease_seconds=settings.lease_seconds, max_attempts=settings.max_attempts)
-    model = OpenAIModel(settings.openai_api_key, settings.openai_model)
+    model = OpenAIModel(
+        settings.openai_api_key, settings.openai_model, base_url=settings.openai_base_url
+    )
     worker = Worker(db, queue, model, settings.lease_seconds, settings.mcp_servers)
     try:
         await run_until_sigterm(worker, settings.poll_seconds)
