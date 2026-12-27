@@ -32,6 +32,12 @@ class ActionStatus(StrEnum):
     FINISHED = "finished"
 
 
+class RolloutStatus(StrEnum):
+    RUNNING = "running"
+    PROMOTED = "promoted"
+    ROLLED_BACK = "rolled_back"
+
+
 class Base(DeclarativeBase):
     type_annotation_map = {
         datetime: DateTime(timezone=True),
@@ -77,6 +83,34 @@ class Version(Base):
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
 
 
+class Rollout(Base):
+    """A new version that gets a share of the new runs. The last row decides what they get."""
+
+    __tablename__ = "rollouts"
+    __table_args__ = (
+        Index(
+            "uq_rollouts_running",
+            "status",
+            unique=True,
+            postgresql_where=text("status = 'running'"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    # None is the worker's own model and prompt.
+    stable: Mapped[str | None] = mapped_column(ForeignKey("versions.name"))
+    candidate: Mapped[str] = mapped_column(ForeignKey("versions.name"))
+    share: Mapped[float]
+    status: Mapped[str] = mapped_column(default=RolloutStatus.RUNNING)
+    started_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    ended_at: Mapped[datetime | None]
+
+    @property
+    def current(self) -> str | None:
+        """The version everyone gets when the rollout is over."""
+        return self.candidate if self.status == RolloutStatus.PROMOTED else self.stable
+
+
 class Run(Base):
     __tablename__ = "runs"
     __table_args__ = (
@@ -94,6 +128,8 @@ class Run(Base):
     session_id: Mapped[UUID] = mapped_column(ForeignKey("sessions.id"))
     idempotency_key: Mapped[str]
     version: Mapped[str | None] = mapped_column(ForeignKey("versions.name"))
+    # Set if the version was drawn at random, so that the run can count as evidence.
+    rollout_id: Mapped[int | None] = mapped_column(ForeignKey("rollouts.id"), index=True)
     status: Mapped[str] = mapped_column(default=RunStatus.QUEUED)
     input: Mapped[str]
     output: Mapped[str | None]
@@ -105,6 +141,18 @@ class Run(Base):
     attempt: Mapped[int] = mapped_column(default=0)
     crashes: Mapped[int] = mapped_column(default=0)
     lease_until: Mapped[datetime | None]
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class Verdict(Base):
+    """Whether the answer of a run was good. The ids keep the order in which they were given."""
+
+    __tablename__ = "verdicts"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    run_id: Mapped[UUID] = mapped_column(ForeignKey("runs.id"), unique=True)
+    passed: Mapped[bool]
+    failure: Mapped[str | None]
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
 
 

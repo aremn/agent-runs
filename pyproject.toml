@@ -20,11 +20,19 @@ dependencies = [
     "uvicorn>=0.34",
 ]
 
+[project.optional-dependencies]
+# Only for agent-runs-rollout: the checks and the judge.
+rollout = ["evalgate"]
+
+[tool.uv.sources]
+evalgate = { url = "https://github.com/aremn/evalgate/archive/b7d6a2e5588c4f790b1a72961f4f75daa0ce9274.zip" }
+
 [project.scripts]
+agent-runs-rollout = "agent_runs.rollout_cli:main"
 agent-runs-worker = "agent_runs.worker:main"
 
 [dependency-groups]
-dev = ["httpx>=0.28", "pytest>=8.3", "pytest-asyncio>=0.25", "ruff>=0.9"]
+dev = ["agent-runs[rollout]", "httpx>=0.28", "pytest>=8.3", "pytest-asyncio>=0.25", "ruff>=0.9"]
 
 [build-system]
 requires = ["hatchling"]

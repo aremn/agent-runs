@@ -35,6 +35,7 @@ flowchart LR
 | A run fails halfway | The session gets the answer and all messages in one transaction, or nothing. |
 | The client disconnects | It reconnects with `Last-Event-ID` and gets the events it missed. |
 | A user cancels | The worker notices at its next heartbeat or write and stops the model call. |
+| A new agent version gives worse answers | It gets 10% of the new runs, its answers are checked, and it is rolled back. Started runs finish on their version. |
 | A caller guesses another owner's id | Every lookup is scoped to the API key's owner and returns 404. |
 
 The queue is in [`queue.py`](src/agent_runs/queue.py), the agent loop in
@@ -100,6 +101,66 @@ It reads files from PostgreSQL and calls the demo CRM over HTTP. The worker upda
 file after each queue poll or lease renewal. Both probes check its age. Readiness also checks
 the CRM port.
 Delete the cluster and its database with `kind delete cluster --name runs`.
+
+Checked with kind 0.33 and Kubernetes 1.37 and a scripted model: a refund was approved, the worker
+pod was killed before the answer, the next pod finished the run, and the refund was made once. If
+Docker still uses cgroup v1, the cluster does not start until you set `failCgroupV1: false` in the
+kubelet configuration.
+
+## Roll out a new agent version
+
+A worse prompt does not raise the error rate. The status is still 200 and the answer sounds just as
+sure, so the usual canary release sees nothing. Here the answers decide:
+
+```bash
+agent-runs-rollout start v2 --model gpt-5-mini --instructions v2.txt --share 0.1
+agent-runs-rollout watch checks.yaml    # grades every answer, rolls back when v2 is worse
+agent-runs-rollout status               # or: promote, stop
+```
+
+A version is a model and a prompt, and it never changes. A run keeps the version it was created
+with, also when another worker takes over or the version is rolled back in the meantime. Checks
+are written in the syntax of [evalgate](https://github.com/aremn/evalgate) and must be true for any
+question, for example "the agent opened a file". A question for a judge model works too. A failed
+run counts as a bad answer.
+
+Try it without an API key, on a fresh copy of the repository with `.env` made from `.env.example`.
+The scripted model of version 2 skips the file in 40% of the runs, the old one in 5%:
+
+```bash
+export COMPOSE_FILE=docker-compose.yml:examples/rollout/compose.yml   # on Windows ; instead of :
+docker compose up --build --detach
+python examples/rollout/traffic.py    # in a second terminal
+docker compose exec worker agent-runs-rollout start v2 --model quick --instructions examples/rollout/v2.txt
+docker compose exec worker agent-runs-rollout watch examples/rollout/checks.yaml
+```
+
+Every run succeeded, and version 2 was gone after 27 seconds:
+
+```text
+v2: rolled back, 10% of runs
+  new  v2: 10 of 15 passed (66.7%)
+  old  default: 172 of 181 passed (95.0%)
+  evidence that the new one is worse: 42.98, rolled back at 20
+```
+
+### Bad luck or a bad version?
+
+At 10% of the traffic there are few answers to judge by, and the question is asked again after each
+of them. "Roll back if it is 5 points worse" would then remove about 44% of versions that are just
+as good. [The rule used here](src/agent_runs/evidence.py) may be asked after every answer. Simulated
+with an old version that passes 90%, up to 10,000 runs in total:
+
+| New version passes | Rolled back | After so many of its own runs, median | In 90% of cases |
+| --- | --- | --- | --- |
+| 90%, just as good | 3.6% | | |
+| 85% | 96.8% | 259 | 714 |
+| 80% | 100% | 85 | 220 |
+| 70% | 100% | 25 | 65 |
+| 50% | 100% | 9 | 21 |
+
+So a broken version is stopped quickly, and a slightly worse one only with a lot of traffic.
+Reproduce the table with `uv run python evals/rollout_rule.py`.
 
 ## Tools that change something
 
@@ -230,6 +291,8 @@ for a refund the user wants.
 - **A failed run leaves no messages in the session**, so the next run does not know about actions
   it made. They stay visible in `/v1/runs/{id}/actions`.
 - **A waiting run waits forever** and holds its session. Decline or cancel it to continue.
+- **A rollout draws a version for every run**, so one conversation can get answers from both. Users
+  who cancel bad answers hide them from the checks. Promoting a version is left to a person.
 - **Events are polled** from the database every 0.3 seconds per connected client. `LISTEN/NOTIFY`
   would be the next step for many clients.
 - **The full history goes to the model.** Long sessions will reach the context limit.

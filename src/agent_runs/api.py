@@ -16,7 +16,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from agent_runs import queue, telemetry
+from agent_runs import queue, rollout, telemetry
 from agent_runs.db import Action, ActionStatus, Database, Event, File, Run, RunStatus, Session
 from agent_runs.settings import ApiSettings
 
@@ -185,8 +185,11 @@ async def create_run(
     try:
         async with db.begin() as tx:
             await owned_session(tx, session_id, owner)
+            version, rollout_id = await rollout.choose_version(tx)
             run = Run(
                 session_id=session_id,
+                version=version,
+                rollout_id=rollout_id,
                 idempotency_key=idempotency_key,
                 input=body.input,
                 traceparent=telemetry.current_traceparent(),

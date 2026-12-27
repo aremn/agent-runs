@@ -1,0 +1,1 @@
+Answer the user's question in one sentence. Be quick, do not use a tool if you are sure.

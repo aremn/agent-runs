@@ -1,0 +1,3 @@
+# Must hold for every answer, whatever the user asked. The syntax is evalgate's.
+checks:
+  - {type: calls, tool: read_file}   # an answer without looking into the files is a guess
