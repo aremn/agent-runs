@@ -49,14 +49,18 @@ docker compose up --build
 
 Gemini and other models with an OpenAI-compatible API also need `OPENAI_BASE_URL` in `.env`.
 
+In a second terminal, run this from the repository root with Bash, curl and jq.
+Replace `replace-me` with a key from `API_KEYS`. The [meeting notes](evals/files/meeting-notes.txt)
+give two dates for the migration. The answer should be **12 August**.
+
 ```bash
 AUTH="Authorization: Bearer replace-me"
-SESSION=$(curl -s -X POST localhost:8000/v1/sessions -H "$AUTH" | jq -r .id)
-curl -X POST localhost:8000/v1/sessions/$SESSION/files -H "$AUTH" -F file=@notes.txt
-RUN=$(curl -s -X POST localhost:8000/v1/sessions/$SESSION/runs -H "$AUTH" \
+SESSION=$(curl -fsS -X POST localhost:8000/v1/sessions -H "$AUTH" | jq -er .id) &&
+curl -fsS localhost:8000/v1/sessions/$SESSION/files -H "$AUTH" -F file=@evals/files/meeting-notes.txt &&
+RUN=$(curl -fsS -X POST localhost:8000/v1/sessions/$SESSION/runs -H "$AUTH" \
   -H "Idempotency-Key: first" -H "Content-Type: application/json" \
-  -d '{"input": "What do my notes say about the deadline?"}' | jq -r .id)
-curl -N localhost:8000/v1/runs/$RUN/events -H "$AUTH"
+  -d '{"input": "What is the new date for the data migration?"}' | jq -er .id) &&
+curl -fN localhost:8000/v1/runs/$RUN/events -H "$AUTH"
 ```
 
 API documentation is at `localhost:8000/docs`.
