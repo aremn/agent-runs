@@ -26,7 +26,11 @@ UNKNOWN = {
 
 class Model(Protocol):
     async def reply(
-        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        *,
+        model: str | None = None,
     ) -> dict[str, Any]:
         """Return one assistant message in the Chat Completions format."""
 
@@ -34,16 +38,22 @@ class Model(Protocol):
 class OpenAIModel:
     def __init__(self, api_key: str, model: str, *, base_url: str | None = None) -> None:
         self._client = AsyncOpenAI(api_key=api_key, base_url=base_url or None)
-        self._model = model
+        self._default_model = model
 
     async def reply(
-        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        *,
+        model: str | None = None,
     ) -> dict[str, Any]:
-        with start_span(f"chat {self._model}") as span:
+        if model is None:
+            model = self._default_model
+        with start_span(f"chat {model}") as span:
             span.set_attribute("gen_ai.operation.name", "chat")
-            span.set_attribute("gen_ai.request.model", self._model)
+            span.set_attribute("gen_ai.request.model", model)
             completion = await self._client.chat.completions.create(
-                model=self._model, messages=messages, tools=tools
+                model=model, messages=messages, tools=tools
             )
             if completion.usage:
                 span.set_attribute("gen_ai.usage.input_tokens", completion.usage.prompt_tokens)
@@ -63,6 +73,8 @@ async def run_agent(
 
     Every step is saved before the next one, so another worker continues from there.
     """
+    instructions = claim.version.instructions if claim.version else SYSTEM_PROMPT
+    model_name = claim.version.model if claim.version else None
     messages = claim.messages or [{"role": "user", "content": claim.input}]
     while True:
         if call := _next_call(messages):
@@ -74,8 +86,8 @@ async def run_agent(
             await queue.save(claim, messages)
             continue
 
-        prompt = [{"role": "system", "content": SYSTEM_PROMPT}, *history, *messages]
-        reply = await model.reply(prompt, tools.schemas)
+        prompt = [{"role": "system", "content": instructions}, *history, *messages]
+        reply = await model.reply(prompt, tools.schemas, model=model_name)
         messages.append(reply)
         if not reply.get("tool_calls"):
             if not reply.get("content"):

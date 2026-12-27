@@ -85,6 +85,16 @@ async def test_a_tool_call_is_returned_as_the_message_to_send_back():
     assert requests == [{"model": "m", "messages": QUESTION, "tools": TOOLS}]
 
 
+async def test_model_override_only_applies_to_one_reply(span_exporter):
+    requests = []
+    client = model(requests, {"role": "assistant", "content": "Done"}, "stop")
+    await client.reply(QUESTION, TOOLS, model="model-2")
+    await client.reply(QUESTION, TOOLS)
+    assert [r["model"] for r in requests] == ["model-2", "m"]
+    spans = span_exporter.get_finished_spans()
+    assert [s.attributes["gen_ai.request.model"] for s in spans] == ["model-2", "m"]
+
+
 async def test_an_answer_that_was_cut_off_is_an_error():
     message = {"role": "assistant", "content": "There are"}
     with pytest.raises(AgentError, match="length"):

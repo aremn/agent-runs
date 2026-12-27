@@ -25,9 +25,11 @@ class ScriptedModel:
 
     def __init__(self, *replies: dict[str, Any] | Exception) -> None:
         self.replies = list(replies)
+        self.models: list[str | None] = []
         self.requests: list[list[dict[str, Any]]] = []
 
-    async def reply(self, messages, tools):
+    async def reply(self, messages, tools, *, model):
+        self.models.append(model)
         self.requests.append(messages)
         reply = self.replies.pop(0)
         if isinstance(reply, Exception):
@@ -60,7 +62,7 @@ def database_url() -> Iterator[str]:
 async def db(database_url: str) -> AsyncIterator[Database]:
     engine = create_async_engine(database_url, poolclass=NullPool)
     async with engine.begin() as connection:
-        await connection.execute(text("TRUNCATE sessions CASCADE"))
+        await connection.execute(text("TRUNCATE sessions, versions CASCADE"))
     yield async_sessionmaker(engine, expire_on_commit=False)
     await engine.dispose()
 

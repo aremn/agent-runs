@@ -18,7 +18,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import Select, and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from agent_runs.db import Action, ActionStatus, Database, Event, Message, Run, RunStatus
+from agent_runs.db import Action, ActionStatus, Database, Event, Message, Run, RunStatus, Version
 
 
 class LeaseLost(Exception):
@@ -41,6 +41,7 @@ class Claim:
     input: str
     messages: list[dict[str, Any]]
     traceparent: str | None
+    version: Version | None
 
 
 class RunQueue:
@@ -83,6 +84,7 @@ class RunQueue:
                     run.input,
                     list(run.messages),
                     run.traceparent,
+                    await tx.get_one(Version, run.version) if run.version is not None else None,
                 )
 
     async def renew(self, claim: Claim) -> None:

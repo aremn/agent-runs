@@ -68,6 +68,15 @@ class File(Base):
     content: Mapped[str]
 
 
+class Version(Base):
+    __tablename__ = "versions"
+
+    name: Mapped[str] = mapped_column(primary_key=True)
+    model: Mapped[str]
+    instructions: Mapped[str]
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
 class Run(Base):
     __tablename__ = "runs"
     __table_args__ = (
@@ -84,6 +93,7 @@ class Run(Base):
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     session_id: Mapped[UUID] = mapped_column(ForeignKey("sessions.id"))
     idempotency_key: Mapped[str]
+    version: Mapped[str | None] = mapped_column(ForeignKey("versions.name"))
     status: Mapped[str] = mapped_column(default=RunStatus.QUEUED)
     input: Mapped[str]
     output: Mapped[str | None]

@@ -49,6 +49,7 @@ class RunOut(BaseModel):
     id: UUID
     session_id: UUID
     status: RunStatus
+    version: str | None
     output: str | None
     error: str | None
 

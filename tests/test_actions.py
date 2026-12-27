@@ -13,7 +13,7 @@ from opentelemetry.trace import StatusCode
 from sqlalchemy import func, select, update
 
 from agent_runs.agent import MAX_STEPS
-from agent_runs.db import ActionStatus, Message, Run
+from agent_runs.db import ActionStatus, Message, Run, Version
 from agent_runs.queue import LeaseLost
 from agent_runs.settings import McpServer
 from agent_runs.worker import Worker
@@ -94,6 +94,41 @@ async def decide(client, action, approved, **kwargs):
 
 def tool_result(model, request=-1):
     return json.loads(model.requests[request][-1]["content"])
+
+
+@pytest.mark.parametrize("pause", ["crash", "approval"])
+async def test_another_worker_resumes_on_the_pinned_version(
+    client, db, queue, servers, run_id, span_exporter, pause
+):
+    async with db.begin() as tx:
+        tx.add(Version(name="v2", model="model-2", instructions="Follow v2"))
+        await tx.flush()
+        await tx.execute(update(Run).where(Run.id == run_id).values(version="v2"))
+
+    if pause == "crash":
+        first = ScriptedModel(call("list_files"), ConnectionResetError())
+        with pytest.raises(ExceptionGroup) as exc:
+            await Worker(db, queue, first, 30, servers).run_once()
+        assert exc.value.subgroup(ConnectionResetError)
+        async with db.begin() as tx:
+            await tx.execute(update(Run).where(Run.id == run_id).values(lease_until=Run.created_at))
+    else:
+        first = ScriptedModel(REFUND)
+        await Worker(db, queue, first, 30, servers).run_once()
+        action = await only_action(client, run_id)
+        assert (await decide(client, action, True)).status_code == 200
+
+    second = ScriptedModel(say("Done"))
+    assert await Worker(db, queue, second, 30, servers).run_once()
+    assert second.requests[0][-1]["role"] == "tool"
+    for model in (first, second):
+        assert set(model.models) == {"model-2"}
+        for request in model.requests:
+            assert request[0] == {"role": "system", "content": "Follow v2"}
+    run = (await client.get(f"/v1/runs/{run_id}")).json()
+    assert (run["version"], run["output"]) == ("v2", "Done")
+    spans = [s for s in span_exporter.get_finished_spans() if s.name == "agent run"]
+    assert [s.attributes["agent_runs.version"] for s in spans] == ["v2", "v2"]
 
 
 async def test_reading_needs_no_approval(client, db, queue, servers, run_id):

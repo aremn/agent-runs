@@ -9,7 +9,8 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import DBAPIError
 
 from agent_runs import telemetry
-from agent_runs.db import Event, File, Message, Run, RunStatus, Session
+from agent_runs.agent import SYSTEM_PROMPT
+from agent_runs.db import Event, File, Message, Run, RunStatus, Session, Version
 from agent_runs.queue import LeaseLost, cancel
 from agent_runs.worker import Worker, run_until_sigterm
 
@@ -36,6 +37,14 @@ async def expire_lease(db, run):
         await tx.execute(update(Run).where(Run.id == run.id).values(lease_until=Run.created_at))
 
 
+async def test_version_cannot_be_changed_after_creation(db):
+    async with db.begin() as tx:
+        tx.add(Version(name="v2", model="model-2", instructions="Follow v2"))
+    with pytest.raises(DBAPIError, match="cannot be updated"):
+        async with db.begin() as tx:
+            await tx.execute(update(Version).values(model="another"))
+
+
 async def test_run_reads_a_file_and_keeps_the_conversation(db, queue):
     run = await add_run(db)
     async with db.begin() as tx:
@@ -43,6 +52,8 @@ async def test_run_reads_a_file_and_keeps_the_conversation(db, queue):
     model = ScriptedModel(call("read_file", '{"name": "a.txt"}'), say("Friday, from a.txt"))
     assert await Worker(db, queue, model, 30).run_once()
 
+    assert model.models == [None, None]
+    assert model.requests[0][0] == {"role": "system", "content": SYSTEM_PROMPT}
     assert json.loads(model.requests[1][-1]["content"]) == {"content": "Friday"}
     assert (await load(db, run)).output == "Friday, from a.txt"
 
@@ -120,10 +131,10 @@ async def test_workers_never_claim_the_same_run(db, queue):
 
 async def test_sigterm_lets_the_current_run_finish(db, queue):
     class StoppedModel(ScriptedModel):
-        async def reply(self, messages, tools):
+        async def reply(self, messages, tools, *, model):
             signal.raise_signal(signal.SIGTERM)
             await asyncio.sleep(0.05)
-            return await super().reply(messages, tools)
+            return await super().reply(messages, tools, model=model)
 
     first, second = await add_run(db), await add_run(db)
     before = signal.getsignal(signal.SIGTERM)
@@ -202,7 +213,7 @@ async def test_worker_marks_progress_while_idle_and_during_a_model_call(db, queu
     marker = tmp_path / "heartbeat"
 
     class SlowModel:
-        async def reply(self, messages, tools):
+        async def reply(self, messages, tools, *, model):
             marker.unlink()
             while not marker.exists():  # noqa: ASYNC110 - the probe observes a file
                 await asyncio.sleep(0.01)
@@ -222,7 +233,7 @@ async def test_cancel_stops_a_model_call_in_progress(db, queue):
     started, stopped = asyncio.Event(), asyncio.Event()
 
     class SlowModel:
-        async def reply(self, messages, tools):
+        async def reply(self, messages, tools, *, model):
             started.set()
             try:
                 await asyncio.sleep(60)

@@ -52,6 +52,8 @@ class Worker:
                 with telemetry.span("agent run", context) as span:
                     span.set_attribute("agent_runs.run_id", str(claim.run_id))
                     span.set_attribute("agent_runs.attempt", claim.attempt)
+                    if claim.version is not None:
+                        span.set_attribute("agent_runs.version", claim.version.name)
                     await self._execute(claim)
                 heartbeat.cancel()
         except* LeaseLost:
