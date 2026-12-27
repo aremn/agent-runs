@@ -1,7 +1,9 @@
 from typing import Annotated
 
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr, StringConstraints
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+NonBlankStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 class McpServer(BaseModel):
@@ -15,7 +17,7 @@ class McpServer(BaseModel):
 class DatabaseSettings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
 
-    database_url: str
+    database_url: NonBlankStr
 
 
 class ApiSettings(DatabaseSettings):
@@ -24,8 +26,8 @@ class ApiSettings(DatabaseSettings):
 
 
 class WorkerSettings(DatabaseSettings):
-    openai_api_key: str
-    openai_model: str
+    openai_api_key: NonBlankStr
+    openai_model: NonBlankStr
     openai_base_url: str | None = None
     mcp_servers: dict[Annotated[str, Field(pattern=r"^[a-z0-9]{1,20}$")], McpServer] = {}
     lease_seconds: float = 30

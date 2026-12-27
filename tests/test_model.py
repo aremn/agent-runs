@@ -5,14 +5,37 @@ import json
 import httpx
 import pytest
 from openai import AsyncOpenAI
+from pydantic import ValidationError
 
 from agent_runs import worker
 from agent_runs.agent import OpenAIModel
-from agent_runs.settings import WorkerSettings
+from agent_runs.settings import DatabaseSettings, WorkerSettings
 from agent_runs.tools import AgentError
 
 TOOLS = [{"type": "function", "function": {"name": "list_files", "parameters": {}}}]
 QUESTION = [{"role": "user", "content": "Which files are there?"}]
+
+
+@pytest.mark.parametrize("value", ["", '"   "'])
+def test_worker_rejects_blank_credentials_in_dotenv(tmp_path, monkeypatch, value):
+    config = tmp_path / "worker.env"
+    config.write_text(f"OPENAI_API_KEY={value}\nOPENAI_MODEL={value}\n")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
+
+    with pytest.raises(ValidationError) as exc:
+        WorkerSettings(_env_file=config, database_url="postgresql+asyncpg://localhost/test")
+    assert {error["loc"] for error in exc.value.errors()} == {
+        ("openai_api_key",),
+        ("openai_model",),
+    }
+
+
+@pytest.mark.parametrize("value", ["", "   "])
+def test_database_rejects_blank_url(monkeypatch, value):
+    monkeypatch.setenv("DATABASE_URL", value)
+    with pytest.raises(ValidationError, match="database_url"):
+        DatabaseSettings(_env_file=None)
 
 
 @pytest.mark.parametrize("override", [None, "http://model:8080/v1"])
