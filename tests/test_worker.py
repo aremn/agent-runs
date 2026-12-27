@@ -198,6 +198,25 @@ async def test_nul_in_a_file_name_goes_back_to_the_model(db, queue):
     assert (await load(db, run)).status == "succeeded"
 
 
+async def test_worker_marks_progress_while_idle_and_during_a_model_call(db, queue, tmp_path):
+    marker = tmp_path / "heartbeat"
+
+    class SlowModel:
+        async def reply(self, messages, tools):
+            marker.unlink()
+            while not marker.exists():  # noqa: ASYNC110 - the probe observes a file
+                await asyncio.sleep(0.01)
+            return say("Done")
+
+    worker = Worker(db, queue, SlowModel(), lease_seconds=0.3, heartbeat_file=marker)
+    assert not await worker.run_once()
+    assert marker.exists()
+    run = await add_run(db)
+    async with asyncio.timeout(5):
+        assert await worker.run_once()
+    assert (await load(db, run)).status == "succeeded"
+
+
 async def test_cancel_stops_a_model_call_in_progress(db, queue):
     run = await add_run(db)
     started, stopped = asyncio.Event(), asyncio.Event()

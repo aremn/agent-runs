@@ -1,3 +1,4 @@
+from pathlib import Path
 from typing import Annotated
 
 from pydantic import BaseModel, Field, SecretStr, StringConstraints
@@ -33,3 +34,4 @@ class WorkerSettings(DatabaseSettings):
     lease_seconds: float = 30
     max_attempts: int = 3
     poll_seconds: float = 0.5
+    worker_heartbeat_file: Path | None = None

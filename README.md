@@ -65,6 +65,42 @@ curl -fN localhost:8000/v1/runs/$RUN/events -H "$AUTH"
 
 API documentation is at `localhost:8000/docs`.
 
+## Local Kubernetes with kind
+
+From the repository root in Bash, export `API_KEYS` (a JSON object mapping keys to owners),
+`OPENAI_API_KEY` and `OPENAI_MODEL`. Optionally export `OPENAI_BASE_URL`. Use a fresh cluster.
+
+```bash
+(
+  set -eo pipefail
+  : "${API_KEYS:?}" "${OPENAI_API_KEY:?}" "${OPENAI_MODEL:?}"
+  docker build -t agent-runs:local .
+  kind create cluster --name runs
+  kind load docker-image agent-runs:local --name runs
+  export POSTGRES_PASSWORD
+  POSTGRES_PASSWORD=$(openssl rand -hex 24)
+  jq -n '{apiVersion:"v1", kind:"Secret", metadata:{name:"agent-runs"},
+    stringData:(env | {API_KEYS, OPENAI_API_KEY, OPENAI_MODEL, OPENAI_BASE_URL, POSTGRES_PASSWORD}
+      | with_entries(select(.value != null)))}' | kubectl create -f -
+  kubectl apply -k k8s/bootstrap
+  kubectl wait --for=condition=complete job/migrate --timeout=5m
+  kubectl rollout status deployment/crm --timeout=2m
+  kubectl rollout status deployment/jaeger --timeout=2m
+  kubectl apply -k k8s
+  kubectl rollout status deployment/worker --timeout=2m
+  kubectl rollout status deployment/api --timeout=2m
+  kubectl port-forward svc/api 8000:8000
+)
+```
+
+Keep the port forward running and try the curl example above. For traces run
+`kubectl port-forward svc/jaeger 16686:16686` in another terminal.
+The worker runs as an unprivileged user without a Docker socket or Kubernetes token.
+It reads files from PostgreSQL and calls the demo CRM over HTTP. The worker updates a heartbeat
+file after each queue poll or lease renewal. Both probes check its age. Readiness also checks
+the CRM port.
+Delete the cluster and its database with `kind delete cluster --name runs`.
+
 ## Tools that change something
 
 Tools come from MCP servers listed in `MCP_SERVERS`. The operator names the tools that only read.

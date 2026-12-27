@@ -1,0 +1,36 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: crm
+spec:
+  selector: {app: crm}
+  ports:
+    - {name: mcp, port: 9000}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: crm
+spec:
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: crm}
+  template:
+    metadata:
+      labels: {app: crm}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: crm
+          image: agent-runs:local
+          imagePullPolicy: Never
+          command: [python, examples/crm.py]
+          env:
+            - {name: HOST, value: "0.0.0.0"}
+          readinessProbe:
+            tcpSocket: {port: 9000}
+          livenessProbe:
+            tcpSocket: {port: 9000}
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: "1", memory: 512Mi}

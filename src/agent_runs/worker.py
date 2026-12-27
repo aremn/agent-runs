@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import signal
+from pathlib import Path
 
 from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError
@@ -24,16 +25,23 @@ class Worker:
         model: Model,
         lease_seconds: float,
         servers: dict[str, McpServer] | None = None,
+        heartbeat_file: Path | None = None,
     ) -> None:
         self._db = db
         self._queue = queue
         self._model = model
         self._servers = servers or {}
         self._heartbeat_seconds = lease_seconds / 3
+        self._heartbeat_file = heartbeat_file
+
+    def _mark_progress(self) -> None:
+        if self._heartbeat_file is not None:
+            self._heartbeat_file.touch()
 
     async def run_once(self) -> bool:
         """Process one run. Return False when the queue is empty."""
         claim = await self._queue.claim()
+        self._mark_progress()
         if claim is None:
             return False
         try:
@@ -78,6 +86,7 @@ class Worker:
         while True:
             await asyncio.sleep(self._heartbeat_seconds)
             await self._queue.renew(claim)
+            self._mark_progress()
 
 
 async def run_until_sigterm(worker: Worker, poll_seconds: float) -> None:
@@ -97,7 +106,14 @@ async def serve(settings: WorkerSettings) -> None:
     model = OpenAIModel(
         settings.openai_api_key, settings.openai_model, base_url=settings.openai_base_url
     )
-    worker = Worker(db, queue, model, settings.lease_seconds, settings.mcp_servers)
+    worker = Worker(
+        db,
+        queue,
+        model,
+        settings.lease_seconds,
+        settings.mcp_servers,
+        settings.worker_heartbeat_file,
+    )
     try:
         await run_until_sigterm(worker, settings.poll_seconds)
     finally:

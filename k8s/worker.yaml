@@ -1,0 +1,67 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+spec:
+  selector:
+    matchLabels: {app: worker}
+  template:
+    metadata:
+      labels: {app: worker}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 300
+      containers:
+        - name: worker
+          image: agent-runs:local
+          imagePullPolicy: Never
+          command: [agent-runs-worker]
+          securityContext:
+            runAsUser: 65534
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          env:
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: agent-runs, key: POSTGRES_PASSWORD}
+            - name: DATABASE_URL
+              value: postgresql+asyncpg://agent:$(POSTGRES_PASSWORD)@db:5432/agent
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://jaeger:4318
+            - {name: WORKER_HEARTBEAT_FILE, value: /tmp/worker-heartbeat}
+            - name: MCP_SERVERS
+              value: '{"crm": {"url": "http://crm:9000/mcp", "read_only": ["find_order"]}}'
+            - name: OPENAI_API_KEY
+              valueFrom:
+                secretKeyRef: {name: agent-runs, key: OPENAI_API_KEY}
+            - name: OPENAI_MODEL
+              valueFrom:
+                secretKeyRef: {name: agent-runs, key: OPENAI_MODEL}
+            - name: OPENAI_BASE_URL
+              valueFrom:
+                secretKeyRef: {name: agent-runs, key: OPENAI_BASE_URL, optional: true}
+          readinessProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - |
+                  import os, socket, sys, time
+                  if time.time() - os.stat(os.environ["WORKER_HEARTBEAT_FILE"]).st_mtime > 30:
+                      sys.exit(1)
+                  socket.create_connection(("crm", 9000), timeout=2).close()
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - |
+                  import os, sys, time
+                  sys.exit(time.time() - os.stat(os.environ["WORKER_HEARTBEAT_FILE"]).st_mtime > 60)
+            timeoutSeconds: 3
+            initialDelaySeconds: 30
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: "1", memory: 512Mi}
