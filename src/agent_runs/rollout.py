@@ -78,13 +78,14 @@ async def record(tx: AsyncSession, run: Run, failure: str | None) -> Rollout:
     return rollout
 
 
-async def not_graded(tx: AsyncSession) -> list[UUID]:
-    """Finished runs of the current rollout without a verdict. Cancelled ones have no answer."""
+async def not_graded(tx: AsyncSession, rollout_id: int) -> list[UUID]:
+    """Finished runs of this rollout without a verdict. Cancelled ones have no answer."""
     ids = await tx.scalars(
         select(Run.id)
         .join(Rollout, Run.rollout_id == Rollout.id)
         .outerjoin(Verdict, Verdict.run_id == Run.id)
         .where(
+            Run.rollout_id == rollout_id,
             Rollout.status == RolloutStatus.RUNNING,
             Run.status.in_((RunStatus.SUCCEEDED, RunStatus.FAILED)),
             Verdict.id.is_(None),
@@ -94,8 +95,8 @@ async def not_graded(tx: AsyncSession) -> list[UUID]:
     return list(ids)
 
 
-async def progress(tx: AsyncSession) -> Progress:
-    rollout = await latest(tx)
+async def progress(tx: AsyncSession, rollout_id: int | None = None) -> Progress:
+    rollout = await latest(tx) if rollout_id is None else await tx.get_one(Rollout, rollout_id)
     if rollout is None:
         raise RolloutError("Nothing has been rolled out yet")
     return Progress(rollout, await _capital(tx, rollout), Counter(await _verdicts(tx, rollout)))

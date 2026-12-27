@@ -1,13 +1,14 @@
 import asyncio
 import random
 import sys
+from types import SimpleNamespace
 
 import pytest
 from conftest import ScriptedModel, call, say
 from sqlalchemy import func, select
 from test_worker import add_run, load
 
-from agent_runs import rollout
+from agent_runs import rollout, rollout_cli
 from agent_runs.db import Rollout, RolloutStatus, Run, Verdict, Version
 from agent_runs.evidence import ENOUGH, evidence
 from agent_runs.rollout import RolloutError, choose_version, finish, not_graded, record, start
@@ -109,13 +110,13 @@ async def test_the_grader_checks_tools_and_counts_failed_runs(db, queue):
     failed = await drawn_run(db, current.id, None, "failed")
     await answer(db, queue, {"role": "assistant", "content": ""})
     async with db() as tx:
-        assert await not_graded(tx) == [good.id, guessed.id, failed.id]
+        assert await not_graded(tx, current.id) == [good.id, guessed.id, failed.id]
     failures = [(await grade(db, checks, run.id))[1] for run in (good, guessed, failed)]
     assert failures[0] is None
     assert "read_file was not called" in failures[1]
     assert failures[2] == "the run failed: The model returned an empty answer"
     async with db() as tx:
-        assert await not_graded(tx) == []
+        assert await not_graded(tx, current.id) == []
 
 
 async def test_a_judge_sees_the_question_and_the_answer(db, queue, tmp_path):
@@ -147,6 +148,24 @@ async def test_watch_ends_with_the_rollout(db, queue, capsys):
     async with asyncio.timeout(5):
         await watching
     assert "v2: promoted" in capsys.readouterr().out
+
+
+async def test_watch_does_not_apply_old_checks_to_the_next_rollout(db, queue, capsys, monkeypatch):
+    await roll_out(db)
+
+    async def between_polls(_seconds):
+        async with db.begin() as tx:
+            assert (await rollout.latest(tx)).candidate == "v2", "watch followed v3"
+            await finish(tx, RolloutStatus.PROMOTED)
+        current = await roll_out(db, "v3")
+        await drawn_run(db, current.id, "v3")
+        await answer(db, queue, say("Friday"))
+
+    monkeypatch.setattr(rollout_cli, "asyncio", SimpleNamespace(sleep=between_polls))
+    await watch(db, NAMES_A_FILE, 2)
+    assert "v2: promoted" in capsys.readouterr().out
+    async with db() as tx:
+        assert await tx.scalar(select(func.count()).select_from(Verdict)) == 0
 
 
 async def test_simultaneous_verdicts_are_all_counted(db, queue):

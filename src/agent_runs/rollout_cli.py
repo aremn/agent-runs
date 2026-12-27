@@ -82,16 +82,20 @@ def _arguments(text: str) -> dict:
 
 
 async def watch(db: Database, checks: Checks, poll_seconds: float) -> None:
-    """Grade the runs of the current rollout until it ends."""
+    """Keep these checks on the rollout that was current when watch started."""
+    async with db() as tx:
+        current = await rollout.latest(tx)
+        if current is None:
+            raise rollout.RolloutError("Nothing has been rolled out yet")
     while True:
         async with db() as tx:
-            waiting = await rollout.not_graded(tx)
+            waiting = await rollout.not_graded(tx, current.id)
         for run_id in waiting:
             run, failure = await grade(db, checks, run_id)
             if failure:
                 print(f"{run.version or 'default'}  {run.id}  {failure}", flush=True)
         async with db() as tx:
-            now = await rollout.progress(tx)
+            now = await rollout.progress(tx, current.id)
         if now.rollout.status != RolloutStatus.RUNNING:
             print(describe(now))
             return
