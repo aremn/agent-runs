@@ -60,3 +60,22 @@ async def test_reviewer_can_override_scripted_decision(
     assert "Earlier attempt: refund" in output and "(started)" in output
     assert f"Payment ledger: ${0 if before_payment else 100} paid on order A." in output
     assert paid == total
+
+
+@pytest.mark.usefixtures("db")
+@pytest.mark.parametrize("interactive", [False, True])
+async def test_same_order_in_new_chat(
+    database_url: str, tmp_path: Path, monkeypatch, capsys, interactive
+):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1]))
+    from examples.refund_demo import compare
+
+    monkeypatch.setattr("builtins.input", lambda prompt: "n")
+    totals = await compare(
+        tmp_path, database_url, before_payment=False, new_chat=True, interactive=interactive
+    )
+    output = capsys.readouterr().out
+    assert "Earlier attempt:" not in output
+    assert totals == (200, 100 if interactive else 200)
+    if interactive:
+        assert "Payment ledger: $100 paid on order A." in output

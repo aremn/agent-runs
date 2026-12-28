@@ -55,6 +55,18 @@ asks again. It still shows $100 after a crash following payment and $0 after a c
 before payment. The customer's next request starts a new run and needs a new decision.
 Add `--interactive` to make it yourself.
 
+### What if the customer opens a new chat?
+
+```bash
+uv run --frozen --no-dev examples/refund_demo.py --new-chat
+```
+
+The customer and order stay the same. The new conversation has no record of the first
+attempt, so the scripted reviewer approves again without checking the ledger. After a
+crash following payment, **both agents pay $200**. Add `--interactive` and check the
+order ledger yourself to avoid the duplicate. A chat history alone cannot prevent
+double payments across conversations.
+
 ## How it works
 
 [![CI](https://github.com/aremn/agent-runs/actions/workflows/ci.yml/badge.svg)](https://github.com/aremn/agent-runs/actions/workflows/ci.yml)

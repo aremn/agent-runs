@@ -173,7 +173,13 @@ def first_request(path: Path, url: str | None, session_id: UUID, before_payment:
 
 
 async def compare(
-    root: Path, url: str, *, before_payment: bool, interactive: bool = False, resume: bool = False
+    root: Path,
+    url: str,
+    *,
+    before_payment: bool,
+    interactive: bool = False,
+    resume: bool = False,
+    new_chat: bool = False,
 ) -> tuple[int, int]:
     engine = create_async_engine(url)
     db = async_sessionmaker(engine, expire_on_commit=False)
@@ -223,9 +229,15 @@ async def compare(
         expected = RunStatus.SUCCEEDED if resume else RunStatus.FAILED
         if status != expected:
             raise RuntimeError(f"Interrupted run ended as {status}, expected {expected}")
+        if new_chat:
+            session_id = uuid4()
+            async with db.begin() as tx:
+                tx.add(Session(id=session_id, owner="demo"))
     finally:
         await engine.dispose()
 
+    if new_chat:
+        print("The customer opens a new chat about the same order.")
     simple_agent(left, REQUEST)
     await durable_agent(right, url, session_id, interactive=interactive)
     return left.paid(), right.paid()
@@ -293,6 +305,7 @@ if __name__ == "__main__":
         "--interactive", action="store_true", help="Review the repeat requests yourself"
     )
     parser.add_argument("--resume", action="store_true", help="Resume the interrupted run first")
+    parser.add_argument("--new-chat", action="store_true", help="Retry in a new conversation")
     options = parser.parse_args()
     interactive = options.interactive
     print(f'Customer: "{REQUEST}"')
@@ -303,7 +316,7 @@ if __name__ == "__main__":
                 case = root / when
                 case.mkdir()
                 timing = "" if interactive else f" {when} payment"
-                repeat = "" if options.resume else " The customer asks again."
+                repeat = "" if options.resume or options.new_chat else " The customer asks again."
                 print(f"\nBoth agents crash{timing}.{repeat}")
                 left, right = asyncio.run(
                     compare(
@@ -312,6 +325,9 @@ if __name__ == "__main__":
                         before_payment=when == "before",
                         interactive=interactive,
                         resume=options.resume,
+                        new_chat=options.new_chat,
                     )
                 )
                 print(f"Total paid: simple agent ${left} | agent-runs ${right}")
+                if right > 100:
+                    print("Duplicate refund: the customer received $100 twice.")
