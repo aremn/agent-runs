@@ -1,5 +1,35 @@
 # agent-runs
 
+An agent sends a $100 refund and crashes before the customer gets a reply.
+The customer asks again and could get paid twice.
+In the same conversation, agent-runs shows the earlier attempt so a reviewer can check the payment and decline the duplicate.
+
+## Try it without API keys
+
+With [uv](https://docs.astral.sh/uv/) and PostgreSQL 17 server tools
+(`initdb`, `postgres`, `pg_isready`, `pg_ctl`) on your PATH, run as a regular user from the repository root.
+The demo starts and removes its own temporary database.
+
+```bash
+uv run --frozen --no-dev examples/refund_demo.py
+```
+
+```text
+Customer: "Please refund $100 on order A."
+Both agents pay $100 and crash before replying. The customer asks again.
+Simple agent                     | agent-runs
+No record in the chat.           | Reviewer sees the earlier attempt.
+Reviewer approves again.         | Reviewer checks payment and declines.
+Total paid: $200                 | Total paid: $100
+```
+
+Both sides use the same scripted refund request and reviewer. The test CRM allows partial
+refunds on a $300 order and records each payment before the process exits. The simple agent
+only has the current request. With agent-runs, the reviewer sees a matching attempt from the
+failed run and checks the CRM. **A reviewer can still approve a second payment.**
+
+## How it works
+
 [![CI](https://github.com/aremn/agent-runs/actions/workflows/ci.yml/badge.svg)](https://github.com/aremn/agent-runs/actions/workflows/ci.yml)
 
 A FastAPI service that runs an LLM agent in the background and keeps the result when things go
