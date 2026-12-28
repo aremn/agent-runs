@@ -69,8 +69,9 @@ class ActionOut(BaseModel):
     status: ActionStatus
     previous_actions: list[dict[str, Any]] | None = Field(
         default=None,
-        description="Earlier calls in this session at approval time. Started means the outcome "
-        "is unknown. Finished means the tool returned, possibly with an error.",
+        description="Earlier calls in this session plus the latest exact tool and argument match "
+        "in another session of this owner (other_session=true) at approval time. Started means "
+        "the outcome is unknown. Finished means the tool returned, possibly with an error.",
     )
 
 

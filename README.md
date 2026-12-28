@@ -2,7 +2,7 @@
 
 An agent sends a $100 refund and crashes before the customer gets a reply.
 The customer asks again and could get paid twice.
-In the same conversation, agent-runs shows the earlier attempt so a reviewer can check the payment and decline the duplicate.
+Even in a new chat, agent-runs can show the earlier attempt so a reviewer can check the payment and decline the duplicate.
 
 ## Try it without API keys
 
@@ -61,11 +61,10 @@ Add `--interactive` to make it yourself.
 uv run --frozen --no-dev examples/refund_demo.py --new-chat
 ```
 
-The customer and order stay the same. The new conversation has no record of the first
-attempt, so the scripted reviewer approves again without checking the ledger. After a
-crash following payment, **both agents pay $200**. Add `--interactive` and check the
-order ledger yourself to avoid the duplicate. A chat history alone cannot prevent
-double payments across conversations.
+After a crash following payment, **the simple agent pays $200 and agent-runs pays $100**.
+The reviewer sees a matching attempt in another chat and checks the ledger. If the crash
+happened before payment, the reviewer approves and both agents pay $100.
+Add `--interactive` to decide yourself. Two identical partial refunds can be legitimate.
 
 ## How it works
 
@@ -360,7 +359,10 @@ for a refund the user wants.
   stop (`SIGTERM`) is not a crash: the worker finishes its run first. Compose gives it 5 minutes.
 - **A failed or cancelled run leaves no chat messages in the session.** The model and the
   approval (`previous_actions` in `/v1/runs/{id}/actions` and `approval_needed`) still see
-  earlier calls. `started` means the outcome is unknown. `finished` means the tool replied,
+  earlier calls in this session. Only the reviewer also sees the latest started or finished
+  call from another session of the same owner with the same tool and identical JSON arguments
+  (`other_session: true`). This snapshot is taken when approval is requested. Concurrent
+  requests can miss each other. `started` means the outcome is unknown. `finished` means the tool replied,
   possibly with an error. Approving a repeat can move money twice.
 - **A waiting run waits forever** and holds its session. Decline or cancel it to continue.
 - **A rollout draws a version for every run**, so one conversation can get answers from both. Users

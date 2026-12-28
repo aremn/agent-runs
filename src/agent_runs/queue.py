@@ -18,7 +18,17 @@ from uuid import UUID, uuid4
 from sqlalchemy import Select, and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from agent_runs.db import Action, ActionStatus, Database, Event, Message, Run, RunStatus, Version
+from agent_runs.db import (
+    Action,
+    ActionStatus,
+    Database,
+    Event,
+    Message,
+    Run,
+    RunStatus,
+    Session,
+    Version,
+)
 
 
 class LeaseLost(Exception):
@@ -60,6 +70,32 @@ async def _previous_actions(
     if exclude_run is not None:
         query = query.where(Action.run_id != exclude_run)
     return [dict(row) for row in (await tx.execute(query)).mappings()]
+
+
+async def _approval_history(
+    tx: AsyncSession, session_id: UUID, action: Action
+) -> list[dict[str, Any]]:
+    previous = await _previous_actions(tx, session_id)
+    owner = select(Session.owner).where(Session.id == session_id).scalar_subquery()
+    match = await tx.scalar(
+        select(Action.status)
+        .join(Run)
+        .join(Session)
+        .where(
+            Session.owner == owner,
+            Session.id != session_id,
+            Action.tool == action.tool,
+            Action.arguments == action.arguments,
+            Action.status.in_([ActionStatus.STARTED, ActionStatus.FINISHED]),
+        )
+        .order_by(Action.created_at.desc(), Action.step.desc())
+        .limit(1)
+    )
+    if match is not None:
+        previous.append(
+            dict(tool=action.tool, arguments=action.arguments, status=match, other_session=True)
+        )
+    return previous
 
 
 class RunQueue:
@@ -157,7 +193,7 @@ class RunQueue:
                 "tool": tool,
                 "arguments": arguments,
                 "read_before": read_before,
-                "previous_actions": await _previous_actions(tx, run.session_id),
+                "previous_actions": await _approval_history(tx, run.session_id, action),
             }
             tx.add(Event(run_id=run.id, type="approval_needed", data=data))
         raise ApprovalNeeded

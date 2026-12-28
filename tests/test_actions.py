@@ -216,6 +216,35 @@ async def test_retry_shows_the_previous_refund(
     assert json.loads(again.requests[0][-2]["content"]) == {"previous_actions": previous}
 
 
+@pytest.mark.parametrize("case", ["match", "other_owner", "other_order"])
+async def test_other_chat_match_is_only_shown_to_its_reviewer(
+    client, db, queue, servers, run_id, case
+):
+    worker = Worker(db, queue, ScriptedModel(REFUND, say("Done")), 30, servers)
+    await worker.run_once()
+    await decide(client, await only_action(client, run_id), True)
+    await worker.run_once()
+
+    if case == "other_owner":
+        client.headers.update(BOB)
+    chat = (await client.post("/v1/sessions")).json()["id"]
+    retry = await client.post(
+        f"/v1/sessions/{chat}/runs", json={"input": "Refund"}, headers={"Idempotency-Key": "k"}
+    )
+    request = call("crm__refund", '{"order": "B-2"}') if case == "other_order" else REFUND
+    model = ScriptedModel(request)
+    await Worker(db, queue, model, 30, servers).run_once()
+    assert [m["role"] for m in model.requests[0]] == ["system", "user"]
+    action = await only_action(client, retry.json()["id"])
+    expected = {
+        "tool": "crm__refund",
+        "arguments": {"order": "A-1"},
+        "status": "finished",
+        "other_session": True,
+    }
+    assert action["previous_actions"] == ([expected] if case == "match" else [])
+
+
 async def test_two_refunds_in_one_reply_can_be_approved_separately(
     client, db, queue, servers, crm, run_id
 ):

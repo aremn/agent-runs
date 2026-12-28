@@ -75,7 +75,7 @@ async def test_same_order_in_new_chat(
         tmp_path, database_url, before_payment=False, new_chat=True, interactive=interactive
     )
     output = capsys.readouterr().out
-    assert "Earlier attempt:" not in output
-    assert totals == (200, 100 if interactive else 200)
+    assert "attempt in another chat" in output
+    assert totals == (200, 100)
     if interactive:
         assert "Payment ledger: $100 paid on order A." in output

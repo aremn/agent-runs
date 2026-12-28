@@ -58,8 +58,9 @@ def approve(crm: CRM, args: dict[str, Any], previous: list[dict[str, Any]]) -> b
         if action["tool"] == "refund" and action["arguments"] == args:
             paid = crm.paid()
             decision = "declines" if paid else "approves"
+            source = " in another chat" if action.get("other_session") else ""
             print(
-                "agent-runs: reviewer sees an earlier attempt, checks the ledger "
+                f"agent-runs: reviewer sees an earlier attempt{source}, checks the ledger "
                 f"(${paid} paid) and {decision}."
             )
             return paid == 0
@@ -79,7 +80,10 @@ def simple_agent(crm: CRM, request: str) -> None:
 
 def review(crm: CRM, event: dict[str, Any]) -> bool:
     for action in event["previous_actions"]:
-        print(f"Earlier attempt: {action['tool']} {action['arguments']} ({action['status']})")
+        source = " in another chat" if action.get("other_session") else ""
+        print(
+            f"Earlier attempt{source}: {action['tool']} {action['arguments']} ({action['status']})"
+        )
     print(f"Requested: {event['tool']} {event['arguments']}")
     print(f"Payment ledger: ${crm.paid()} paid on order A.")
     while True:
@@ -184,10 +188,11 @@ async def compare(
     engine = create_async_engine(url)
     db = async_sessionmaker(engine, expire_on_commit=False)
     session_id = uuid4()
+    owner = str(uuid4())  # Each scenario has its own payment ledger.
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
     async with db.begin() as tx:
-        tx.add(Session(id=session_id, owner="demo"))
+        tx.add(Session(id=session_id, owner=owner))
 
     left, right = CRM(root / "simple"), CRM(root / "durable")
     for crm, database in [(left, None), (right, url)]:
@@ -232,7 +237,7 @@ async def compare(
         if new_chat:
             session_id = uuid4()
             async with db.begin() as tx:
-                tx.add(Session(id=session_id, owner="demo"))
+                tx.add(Session(id=session_id, owner=owner))
     finally:
         await engine.dispose()
 
