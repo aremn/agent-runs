@@ -69,8 +69,9 @@ class ActionOut(BaseModel):
     status: ActionStatus
     previous_actions: list[dict[str, Any]] | None = Field(
         default=None,
-        description="Earlier calls in this session plus the latest exact tool and argument match "
-        "in another session of this owner (other_session=true). Refreshed while waiting, "
+        description="Earlier calls in this session plus one entry per matching status for the "
+        "same tool and arguments in this owner's other sessions (other_session=true). "
+        "Refreshed while waiting, "
         "then recorded at decision time. Approved means awaiting execution. Started means "
         "the outcome is unknown. Finished means the tool returned, possibly with an error.",
     )

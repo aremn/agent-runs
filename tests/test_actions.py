@@ -283,6 +283,31 @@ async def test_pending_refund_tracks_matching_approval_in_another_chat(
     assert (await only_action(client, retry_id))["previous_actions"] == previous
 
 
+async def test_newer_completed_refund_does_not_hide_queued_payment(
+    client, db, queue, servers, crm, run_id
+):
+    worker = Worker(db, queue, ScriptedModel(REFUND, REFUND, REFUND, say("Paid")), 30, servers)
+    await worker.run_once()
+    requests = []
+    for _ in range(2):
+        chat = (await client.post("/v1/sessions")).json()["id"]
+        run = await client.post(
+            f"/v1/sessions/{chat}/runs", json={"input": "Refund"}, headers={"Idempotency-Key": "k"}
+        )
+        await worker.run_once()
+        requests.append(run.json()["id"])
+    second, third = requests
+    await decide(client, await only_action(client, second), True)
+    await worker.run_once()
+    await decide(client, await only_action(client, run_id), True)
+    assert crm.refunds == ["A-1"]
+    pending = await only_action(client, third)
+    history = pending["previous_actions"]
+    assert {entry["status"] for entry in history} == {"approved", "finished"}
+    decision = await decide(client, pending, False)
+    assert decision.json()["previous_actions"] == history
+
+
 async def test_two_refunds_in_one_reply_can_be_approved_separately(
     client, db, queue, servers, crm, run_id
 ):

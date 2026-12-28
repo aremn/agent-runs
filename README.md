@@ -255,6 +255,10 @@ even if the ledger shows zero. Restart the worker and check the ledger before de
 Each GET refreshes the history while waiting. The decision records it at that point.
 Two reviewers can still approve at the same time.
 
+Try three chats with the same refund. Complete the second refund, pause the worker,
+then approve the first. Refresh the third request. You should see both `finished`
+and `approved`. Even if the ledger shows one payment, another is queued.
+
 An approved action is marked as started before the call. If the worker is killed after that, the
 next one sees the mark and cannot know whether the refund happened, so it does not try again. In a
 live check with `gemini-3.5-flash` the worker was killed right after the refund. The demo CRM
@@ -367,9 +371,10 @@ for a refund the user wants.
   stop (`SIGTERM`) is not a crash: the worker finishes its run first. Compose gives it 5 minutes.
 - **A failed or cancelled run leaves no chat messages in the session.** The model and the
   approval (`previous_actions` in `/v1/runs/{id}/actions` and `approval_needed`) still see
-  earlier calls in this session. Only the reviewer also sees the latest matching action
-  from another session of the same owner with the same tool and identical JSON arguments
-  (`other_session: true`). This includes started and finished calls, plus approvals
+  earlier calls in this session. Only the reviewer also sees matches from this owner's
+  other sessions with the same tool and identical JSON arguments (`other_session: true`).
+  Each status appears once across those sessions, so entries cannot be used to count payments.
+  This includes started and finished calls, plus approvals
   still awaiting execution in a queued or running job. Concurrent
   requests can miss each other. `started` means the outcome is unknown. `finished` means the tool replied,
   possibly with an error. Approving a repeat can move money twice.

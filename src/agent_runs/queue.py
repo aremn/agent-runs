@@ -77,8 +77,9 @@ async def approval_history(
 ) -> list[dict[str, Any]]:
     previous = await _previous_actions(tx, session_id)
     owner = select(Session.owner).where(Session.id == session_id).scalar_subquery()
-    match = await tx.scalar(
+    matches = await tx.scalars(
         select(Action.status)
+        .distinct()
         .join(Run)
         .join(Session)
         .where(
@@ -94,12 +95,11 @@ async def approval_history(
                 ),
             ),
         )
-        .order_by(Action.created_at.desc(), Action.step.desc())
-        .limit(1)
+        .order_by(Action.status)
     )
-    if match is not None:
+    for status in matches:
         previous.append(
-            dict(tool=action.tool, arguments=action.arguments, status=match, other_session=True)
+            dict(tool=action.tool, arguments=action.arguments, status=status, other_session=True)
         )
     return previous
 
