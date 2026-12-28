@@ -33,6 +33,7 @@ flowchart LR
 | The agent wants to change something | The run waits without a worker until its owner approves or declines. |
 | A slow worker returns after losing its lease | Its attempt number is stale, so its writes are rejected. |
 | A run fails halfway | The session gets the answer and all messages in one transaction, or nothing. |
+| You ask again with a new key after a failure or cancellation | The model and the next approval show earlier actions in this session. Check the CRM before approving another refund. |
 | The client disconnects | It reconnects with `Last-Event-ID` and gets the events it missed. |
 | A user cancels | The worker notices at its next heartbeat or write and stops the model call. |
 | A new agent version gives worse answers | It gets 10% of the new runs, its answers are checked, and it is rolled back. Started runs finish on their version. |
@@ -288,8 +289,10 @@ for a refund the user wants.
 - **Model calls and reading tools run at least once.** A worker that dies before it saves a step
   repeats it. Actions run at most once, so after a crash a person may have to check one. A normal
   stop (`SIGTERM`) is not a crash: the worker finishes its run first. Compose gives it 5 minutes.
-- **A failed run leaves no messages in the session**, so the next run does not know about actions
-  it made. They stay visible in `/v1/runs/{id}/actions`.
+- **A failed or cancelled run leaves no chat messages in the session.** The model and the
+  approval (`previous_actions` in `/v1/runs/{id}/actions` and `approval_needed`) still see
+  earlier calls. `started` means the outcome is unknown. `finished` means the tool replied,
+  possibly with an error. Approving a repeat can move money twice.
 - **A waiting run waits forever** and holds its session. Decline or cancel it to continue.
 - **A rollout draws a version for every run**, so one conversation can get answers from both. Users
   who cancel bad answers hide them from the checks. Promoting a version is left to a person.

@@ -42,6 +42,24 @@ class Claim:
     messages: list[dict[str, Any]]
     traceparent: str | None
     version: Version | None
+    previous_actions: list[dict[str, Any]]
+
+
+async def _previous_actions(
+    tx: AsyncSession, session_id: UUID, *, exclude_run: UUID | None = None
+) -> list[dict[str, Any]]:
+    query = (
+        select(Action.tool, Action.arguments, Action.status)
+        .join(Run)
+        .where(
+            Run.session_id == session_id,
+            Action.status.in_([ActionStatus.STARTED, ActionStatus.FINISHED]),
+        )
+        .order_by(Action.created_at, Action.step)
+    )
+    if exclude_run is not None:
+        query = query.where(Action.run_id != exclude_run)
+    return [dict(row) for row in (await tx.execute(query)).mappings()]
 
 
 class RunQueue:
@@ -85,6 +103,7 @@ class RunQueue:
                     list(run.messages),
                     run.traceparent,
                     await tx.get_one(Version, run.version) if run.version is not None else None,
+                    await _previous_actions(tx, run.session_id, exclude_run=run.id),
                 )
 
     async def renew(self, claim: Claim) -> None:
@@ -138,6 +157,7 @@ class RunQueue:
                 "tool": tool,
                 "arguments": arguments,
                 "read_before": read_before,
+                "previous_actions": await _previous_actions(tx, run.session_id),
             }
             tx.add(Event(run_id=run.id, type="approval_needed", data=data))
         raise ApprovalNeeded

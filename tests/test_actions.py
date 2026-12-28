@@ -167,6 +167,76 @@ async def test_an_action_waits_for_approval_and_runs_once(client, db, queue, ser
     assert roles == ["user", "assistant", "tool", "assistant"]
 
 
+@pytest.mark.parametrize("case", ["failed", "cancelled", "unknown"])
+async def test_retry_shows_the_previous_refund(
+    client, db, queue, servers, crm, session_id, run_id, case
+):
+    # Cancel at a second approval, or fail with an empty model answer after the refund.
+    model = ScriptedModel(REFUND, REFUND if case == "cancelled" else say(""))
+    worker = Worker(db, queue, model, 30, servers)
+    await worker.run_once()
+    first = await only_action(client, run_id)
+    await decide(client, first, True)
+    if case == "unknown":
+        crm.hang.clear()
+        dying = asyncio.create_task(worker.run_once())
+        async with asyncio.timeout(10):
+            await crm.refund_started.wait()
+        dying.cancel()
+        await asyncio.gather(dying, return_exceptions=True)
+        crm.hang.set()
+        async with db.begin() as tx:
+            await tx.execute(update(Run).values(lease_until=Run.created_at))
+    await worker.run_once()
+    if case == "cancelled":
+        await client.post(f"/v1/runs/{run_id}/cancel")
+    run = (await client.get(f"/v1/runs/{run_id}")).json()
+    assert run["status"] == ("cancelled" if case == "cancelled" else "failed")
+    assert crm.refunds == ["A-1"]
+
+    url = f"/v1/sessions/{session_id}/runs"
+    retry = await client.post(url, json={"input": "Refund"}, headers={"Idempotency-Key": "new"})
+    retry_id = retry.json()["id"]
+    # Even if the model repeats the call, a person can spot it before approving.
+    again = ScriptedModel(REFUND, say("Done"))
+    worker = Worker(db, queue, again, 30, servers)
+    await worker.run_once()
+    action = await only_action(client, retry_id)
+    previous = action.get("previous_actions", [])
+    await decide(client, action, not previous)
+    await worker.run_once()
+    assert crm.refunds == ["A-1"], action
+    assert previous == [
+        {
+            "tool": "crm__refund",
+            "arguments": {"order": "A-1"},
+            "status": "started" if case == "unknown" else "finished",
+        }
+    ]
+    assert json.loads(again.requests[0][-2]["content"]) == {"previous_actions": previous}
+
+
+async def test_two_refunds_in_one_reply_can_be_approved_separately(
+    client, db, queue, servers, crm, run_id
+):
+    both = call("crm__refund", '{"order": "A-1"}')
+    both["tool_calls"].append({**REFUND["tool_calls"][0], "id": "call_2"})
+    worker = Worker(db, queue, ScriptedModel(both, say("Done")), 30, servers)
+    await worker.run_once()
+    await decide(client, await only_action(client, run_id), True)
+    await worker.run_once()
+    first, second = (await client.get(f"/v1/runs/{run_id}/actions")).json()
+    assert first["previous_actions"] == []
+    assert second["previous_actions"] == [
+        {"tool": first["tool"], "arguments": first["arguments"], "status": "finished"}
+    ]
+    assert crm.refunds == ["A-1"]
+    decision = await decide(client, second, True)
+    assert decision.json()["previous_actions"] == second["previous_actions"]
+    await worker.run_once()
+    assert crm.refunds == ["A-1", "A-1"]
+
+
 async def test_waiting_for_approval_is_not_a_trace_error(
     client, db, queue, servers, run_id, span_exporter
 ):

@@ -67,6 +67,11 @@ class ActionOut(BaseModel):
         "this action, the idea came from one of them."
     )
     status: ActionStatus
+    previous_actions: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Earlier calls in this session at approval time. Started means the outcome "
+        "is unknown. Finished means the tool returned, possibly with an error.",
+    )
 
 
 class Decision(BaseModel):
@@ -224,19 +229,30 @@ async def cancel_run(run_id: UUID, db: Db, owner: Owner) -> Run:
         return await queue.cancel(tx, run_id)
 
 
-@app.get("/v1/runs/{run_id}/actions", response_model=list[ActionOut])
-async def list_actions(run_id: UUID, db: Db, owner: Owner) -> list[Action]:
+async def _approvals(tx: AsyncSession, run_id: UUID) -> dict[str, list[dict[str, Any]]]:
+    events = await tx.scalars(
+        select(Event.data).where(Event.run_id == run_id, Event.type == "approval_needed")
+    )
+    return {e["action_id"]: e["previous_actions"] for e in events if "previous_actions" in e}
+
+
+@app.get("/v1/runs/{run_id}/actions")
+async def list_actions(run_id: UUID, db: Db, owner: Owner) -> list[ActionOut]:
     """Every call that needed an approval, with the decision."""
     async with db() as tx:
         await owned_run(tx, run_id, owner)
         actions = await tx.scalars(
             select(Action).where(Action.run_id == run_id).order_by(Action.step)
         )
-        return list(actions)
+        approvals = await _approvals(tx, run_id)
+        result = [ActionOut.model_validate(action) for action in actions]
+        for item in result:
+            item.previous_actions = approvals.get(str(item.id))
+        return result
 
 
-@app.post("/v1/actions/{action_id}/decision", response_model=ActionOut)
-async def decide_action(action_id: UUID, body: Decision, db: Db, owner: Owner) -> Action:
+@app.post("/v1/actions/{action_id}/decision")
+async def decide_action(action_id: UUID, body: Decision, db: Db, owner: Owner) -> ActionOut:
     async with db.begin() as tx:
         action = await tx.scalar(
             select(Action)
@@ -250,7 +266,9 @@ async def decide_action(action_id: UUID, body: Decision, db: Db, owner: Owner) -
             await queue.decide(tx, action, body.approved)
         except queue.NotWaiting:
             raise HTTPException(409, "This action is not waiting for a decision") from None
-        return action
+        result = ActionOut.model_validate(action)
+        result.previous_actions = (await _approvals(tx, action.run_id)).get(str(action.id))
+        return result
 
 
 @app.get("/v1/runs/{run_id}/events")
