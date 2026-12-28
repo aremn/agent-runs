@@ -20,7 +20,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from agent_runs.agent import UNKNOWN, run_agent
-from agent_runs.db import Action, Base, Database, Event, Run, Session
+from agent_runs.db import Action, Base, Database, Event, Run, RunStatus, Session
 from agent_runs.queue import ApprovalNeeded, RunQueue, decide
 from agent_runs.tools import Tools
 
@@ -193,13 +193,20 @@ async def compare(
         if process.exitcode != CRASH or crm.paid() != (0 if before_payment else 100):
             raise RuntimeError(f"Unexpected exit {process.exitcode} with ${crm.paid()} paid")
 
-    # The first worker died inside the tool call. Wait for its lease to expire.
-    await asyncio.sleep(1.1)
     queue = RunQueue(db, lease_seconds=1, max_attempts=2 if resume else 1)
     try:
-        claim = await queue.claim()
+        async with db() as tx:
+            run_id = (await tx.scalars(select(Run.id).where(Run.session_id == session_id))).one()
+        # An empty poll can mean either a live lease or an exhausted retry budget.
+        async with asyncio.timeout(10):
+            while (claim := await queue.claim()) is None:
+                async with db() as tx:
+                    status = (await tx.get_one(Run, run_id)).status
+                if status != RunStatus.RUNNING:
+                    break
+                await asyncio.sleep(0.05)
         if resume:
-            if claim is None or claim.session_id != session_id:
+            if claim is None or claim.run_id != run_id:
                 raise RuntimeError("Expected to reclaim the interrupted run")
             paid = right.paid()
             tools = RefundTools(db, session_id, right)
@@ -211,6 +218,11 @@ async def compare(
             print(f"Before the customer asks again: ${paid} paid.")
         elif claim is not None:
             raise RuntimeError("Unexpected queued run")
+        async with db() as tx:
+            status = (await tx.get_one(Run, run_id)).status
+        expected = RunStatus.SUCCEEDED if resume else RunStatus.FAILED
+        if status != expected:
+            raise RuntimeError(f"Interrupted run ended as {status}, expected {expected}")
     finally:
         await engine.dispose()
 

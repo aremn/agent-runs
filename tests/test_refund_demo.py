@@ -2,8 +2,22 @@ from pathlib import Path
 
 import pytest
 
+from agent_runs.queue import RunQueue
 
-@pytest.mark.usefixtures("db")
+
+@pytest.fixture
+def busy_queue(monkeypatch):
+    """The parent polls once while the interrupted run is still unavailable."""
+    claim = RunQueue.claim
+
+    async def unavailable_once(self):
+        monkeypatch.setattr(RunQueue, "claim", claim)
+        return None
+
+    monkeypatch.setattr(RunQueue, "claim", unavailable_once)
+
+
+@pytest.mark.usefixtures("db", "busy_queue")
 @pytest.mark.parametrize("resume", [False, True])
 @pytest.mark.parametrize(
     ("before_payment", "simple_total", "decision"),
