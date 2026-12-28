@@ -16,17 +16,21 @@ uv run --frozen --no-dev examples/refund_demo.py
 
 ```text
 Customer: "Please refund $100 on order A."
-Both agents pay $100 and crash before replying. The customer asks again.
-Simple agent                     | agent-runs
-No record in the chat.           | Reviewer sees the earlier attempt.
-Reviewer approves again.         | Reviewer checks payment and declines.
-Total paid: $200                 | Total paid: $100
+
+Both agents crash after payment. The customer asks again.
+agent-runs: reviewer sees an earlier attempt, checks the ledger ($100 paid) and declines.
+Total paid: simple agent $200 | agent-runs $100
+
+Both agents crash before payment. The customer asks again.
+agent-runs: reviewer sees an earlier attempt, checks the ledger ($0 paid) and approves.
+Total paid: simple agent $100 | agent-runs $100
 ```
 
-Both sides use the same scripted refund request and reviewer. The test CRM allows partial
-refunds on a $300 order and records each payment before the process exits. The simple agent
-only has the current request. With agent-runs, the reviewer sees a matching attempt from the
-failed run and checks the CRM. **A reviewer can still approve a second payment.**
+Each scenario starts with a fresh $300 order that allows partial refunds. Both agents use the
+same scripted request and reviewer. The simple agent loses the unfinished chat turn, so the
+reviewer approves the request again. With agent-runs, the reviewer sees a previous attempt
+marked `started` in both cases. Only the payment ledger tells them whether the money went out.
+**A reviewer can still approve a second payment.**
 
 ## How it works
 

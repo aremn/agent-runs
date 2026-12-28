@@ -53,7 +53,13 @@ def approve(crm: CRM, args: dict[str, Any], previous: list[dict[str, Any]]) -> b
     # Stand in for a reviewer who checks the CRM when shown a matching attempt.
     for action in previous:
         if action["tool"] == "refund" and action["arguments"] == args:
-            return crm.paid() == 0
+            paid = crm.paid()
+            decision = "declines" if paid else "approves"
+            print(
+                "agent-runs: reviewer sees an earlier attempt, checks the ledger "
+                f"(${paid} paid) and {decision}."
+            )
+            return paid == 0
     return True
 
 
@@ -101,21 +107,26 @@ async def durable_agent(crm: CRM, url: str, session_id: UUID) -> None:
         await engine.dispose()
 
 
-class CrashAfterPayment(CRM):
+class CrashingCRM(CRM):
+    def __init__(self, ledger: Path, before_payment: bool):
+        super().__init__(ledger)
+        self.before_payment = before_payment
+
     def refund(self, order: str, dollars: int) -> None:
-        super().refund(order, dollars)
+        if not self.before_payment:
+            super().refund(order, dollars)
         os._exit(CRASH)  # no reply, no cleanup, no opportunity to mark the action finished
 
 
-def first_request(path: Path, url: str | None, session_id: UUID) -> None:
-    crm = CrashAfterPayment(path)
+def first_request(path: Path, url: str | None, session_id: UUID, before_payment: bool) -> None:
+    crm = CrashingCRM(path, before_payment)
     if url is None:
         simple_agent(crm, REQUEST)
     else:
         asyncio.run(durable_agent(crm, url, session_id))
 
 
-async def compare(root: Path, url: str) -> tuple[int, int]:
+async def compare(root: Path, url: str, *, before_payment: bool) -> tuple[int, int]:
     engine = create_async_engine(url)
     db = async_sessionmaker(engine, expire_on_commit=False)
     session_id = uuid4()
@@ -127,12 +138,12 @@ async def compare(root: Path, url: str) -> tuple[int, int]:
     left, right = CRM(root / "simple"), CRM(root / "durable")
     for crm, database in [(left, None), (right, url)]:
         process = multiprocessing.get_context("spawn").Process(
-            target=first_request, args=(crm.ledger, database, session_id)
+            target=first_request, args=(crm.ledger, database, session_id, before_payment)
         )
         process.start()
         process.join()
-        if process.exitcode != CRASH or crm.paid() != 100:
-            raise RuntimeError(f"Expected a crash after payment, got exit {process.exitcode}")
+        if process.exitcode != CRASH or crm.paid() != (0 if before_payment else 100):
+            raise RuntimeError(f"Unexpected exit {process.exitcode} with ${crm.paid()} paid")
 
     # Let the dead worker's lease expire. The next poll closes the failed run.
     await asyncio.sleep(1.1)
@@ -203,13 +214,13 @@ def postgres(root: Path) -> Iterator[str]:
 
 
 if __name__ == "__main__":
+    print(f'Customer: "{REQUEST}"')
     with TemporaryDirectory() as directory:
         root = Path(directory)
         with postgres(root) as url:
-            left, right = asyncio.run(compare(root, url))
-    print(f'Customer: "{REQUEST}"')
-    print("Both agents pay $100 and crash before replying. The customer asks again.")
-    print(f"{'Simple agent':<32} | agent-runs")
-    print(f"{'No record in the chat.':<32} | Reviewer sees the earlier attempt.")
-    print(f"{'Reviewer approves again.':<32} | Reviewer checks payment and declines.")
-    print(f"{f'Total paid: ${left}':<32} | Total paid: ${right}")
+            for when in ("after", "before"):
+                case = root / when
+                case.mkdir()
+                print(f"\nBoth agents crash {when} payment. The customer asks again.")
+                left, right = asyncio.run(compare(case, url, before_payment=when == "before"))
+                print(f"Total paid: simple agent ${left} | agent-runs ${right}")
