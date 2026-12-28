@@ -32,6 +32,16 @@ reviewer approves the request again. With agent-runs, the reviewer sees a previo
 marked `started` in both cases. Only the payment ledger tells them whether the money went out.
 **A reviewer can still approve a second payment.**
 
+To make the two decisions yourself, run:
+
+```bash
+uv run --frozen --no-dev examples/refund_demo.py --interactive
+```
+
+You review only the repeat requests in agent-runs. Check the ledger and enter `y` to pay
+or `n` to decline. Aim for $100 in each case. Try approving both to see what happens
+when a reviewer ignores the earlier payment. All payments are simulated.
+
 ## How it works
 
 [![CI](https://github.com/aremn/agent-runs/actions/workflows/ci.yml/badge.svg)](https://github.com/aremn/agent-runs/actions/workflows/ci.yml)

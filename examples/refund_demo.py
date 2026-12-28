@@ -1,5 +1,6 @@
 """Two requests, one lost reply. Only the payment ledger survives on the simple side."""
 
+import argparse
 import asyncio
 import json
 import multiprocessing
@@ -74,7 +75,18 @@ def simple_agent(crm: CRM, request: str) -> None:
         history.write_text(json.dumps(previous))
 
 
-async def durable_agent(crm: CRM, url: str, session_id: UUID) -> None:
+def review(crm: CRM, event: dict[str, Any]) -> bool:
+    for action in event["previous_actions"]:
+        print(f"Earlier attempt: {action['tool']} {action['arguments']} ({action['status']})")
+    print(f"Requested: {event['tool']} {event['arguments']}")
+    print(f"Payment ledger: ${crm.paid()} paid on order A.")
+    while True:
+        answer = input("Approve this refund? [y/n] ").strip().lower()
+        if answer in ("y", "n"):
+            return answer == "y"
+
+
+async def durable_agent(crm: CRM, url: str, session_id: UUID, *, interactive: bool = False) -> None:
     engine = create_async_engine(url)
     db = async_sessionmaker(engine, expire_on_commit=False)
     queue = RunQueue(db, lease_seconds=1, max_attempts=1)
@@ -92,8 +104,13 @@ async def durable_agent(crm: CRM, url: str, session_id: UUID) -> None:
                 event = await tx.scalar(
                     select(Event).where(Event.run_id == run.id, Event.type == "approval_needed")
                 )
-                action = await tx.get_one(Action, UUID(event.data["action_id"]))
-                await decide(tx, action, approve(crm, args, event.data["previous_actions"]))
+                data = event.data
+            approved = (
+                review(crm, data) if interactive else approve(crm, args, data["previous_actions"])
+            )
+            async with db.begin() as tx:
+                action = await tx.get_one(Action, UUID(data["action_id"]))
+                await decide(tx, action, approved)
         claim = await queue.claim()
         assert claim and claim.run_id == run.id
         status = await queue.start_action(claim, 1, "refund", args, [])
@@ -126,7 +143,9 @@ def first_request(path: Path, url: str | None, session_id: UUID, before_payment:
         asyncio.run(durable_agent(crm, url, session_id))
 
 
-async def compare(root: Path, url: str, *, before_payment: bool) -> tuple[int, int]:
+async def compare(
+    root: Path, url: str, *, before_payment: bool, interactive: bool = False
+) -> tuple[int, int]:
     engine = create_async_engine(url)
     db = async_sessionmaker(engine, expire_on_commit=False)
     session_id = uuid4()
@@ -153,7 +172,7 @@ async def compare(root: Path, url: str, *, before_payment: bool) -> tuple[int, i
     await engine.dispose()
 
     simple_agent(left, REQUEST)
-    await durable_agent(right, url, session_id)
+    await durable_agent(right, url, session_id, interactive=interactive)
     return left.paid(), right.paid()
 
 
@@ -214,6 +233,11 @@ def postgres(root: Path) -> Iterator[str]:
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--interactive", action="store_true", help="Review the repeat requests yourself"
+    )
+    interactive = parser.parse_args().interactive
     print(f'Customer: "{REQUEST}"')
     with TemporaryDirectory() as directory:
         root = Path(directory)
@@ -221,6 +245,9 @@ if __name__ == "__main__":
             for when in ("after", "before"):
                 case = root / when
                 case.mkdir()
-                print(f"\nBoth agents crash {when} payment. The customer asks again.")
-                left, right = asyncio.run(compare(case, url, before_payment=when == "before"))
+                timing = "" if interactive else f" {when} payment"
+                print(f"\nBoth agents crash{timing}. The customer asks again.")
+                left, right = asyncio.run(
+                    compare(case, url, before_payment=when == "before", interactive=interactive)
+                )
                 print(f"Total paid: simple agent ${left} | agent-runs ${right}")
