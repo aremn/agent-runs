@@ -3,20 +3,21 @@
 import json
 import os
 import time
+import urllib.error
 import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import uuid4
 
-API = os.environ.get("AGENT_RUNS_URL", "http://localhost:8000") + "/v1"
+API = os.environ.get("AGENT_RUNS_URL", "http://localhost:8000").rstrip("/")
 KEY = os.environ.get("AGENT_RUNS_KEY", "replace-me")
 NOTES = Path(__file__).parents[2] / "evals" / "files" / "meeting-notes.txt"
 
 
 def call(method: str, path: str, data: bytes | None = None, **headers: str) -> dict:
     headers = {"Authorization": f"Bearer {KEY}", "Content-Type": "application/json", **headers}
-    request = urllib.request.Request(API + path, data, headers, method=method)
+    request = urllib.request.Request(API + "/v1" + path, data, headers, method=method)
     with urllib.request.urlopen(request) as response:
         return json.load(response)
 
@@ -37,7 +38,26 @@ def ask(_: int) -> dict:
     return run
 
 
+def wait_for_api() -> None:
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            with urllib.request.urlopen(API + "/health", timeout=2) as response:
+                if json.load(response) != {"status": "ok"}:
+                    raise SystemExit("Unexpected response from /health")
+                return
+        except urllib.error.HTTPError as error:
+            if error.code < 500:
+                raise
+        except (urllib.error.URLError, ConnectionError, TimeoutError):
+            pass
+        if time.monotonic() >= deadline:
+            raise SystemExit("API not ready after 30 seconds. Check docker compose logs api")
+        time.sleep(0.5)
+
+
 def main() -> None:
+    wait_for_api()
     answered: Counter[str] = Counter()
     with ThreadPoolExecutor(4) as users:
         while True:
