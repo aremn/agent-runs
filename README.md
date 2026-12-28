@@ -248,10 +248,11 @@ curl -X POST localhost:8000/v1/actions/ACTION_ID/decision -H "$AUTH" \
 ```
 
 If two chats request the same refund before either is approved, both initial
-`approval_needed` events can show empty histories. Approve one, wait for the payment,
-then fetch the second run's actions again. While it waits, each GET refreshes
-`previous_actions` so you can see the matching call with `other_session: true`.
-Check the ledger before deciding. The decision records the history at that point.
+`approval_needed` events can show empty histories. Pause the worker, approve one,
+then fetch the second run's actions again. Look for `other_session: true` and
+`status: "approved"` in `previous_actions`. The first payment can still go through
+even if the ledger shows zero. Restart the worker and check the ledger before deciding.
+Each GET refreshes the history while waiting. The decision records it at that point.
 Two reviewers can still approve at the same time.
 
 An approved action is marked as started before the call. If the worker is killed after that, the
@@ -366,9 +367,10 @@ for a refund the user wants.
   stop (`SIGTERM`) is not a crash: the worker finishes its run first. Compose gives it 5 minutes.
 - **A failed or cancelled run leaves no chat messages in the session.** The model and the
   approval (`previous_actions` in `/v1/runs/{id}/actions` and `approval_needed`) still see
-  earlier calls in this session. Only the reviewer also sees the latest started or finished
-  call from another session of the same owner with the same tool and identical JSON arguments
-  (`other_session: true`). This snapshot is taken when approval is requested. Concurrent
+  earlier calls in this session. Only the reviewer also sees the latest matching action
+  from another session of the same owner with the same tool and identical JSON arguments
+  (`other_session: true`). This includes started and finished calls, plus approvals
+  still awaiting execution in a queued or running job. Concurrent
   requests can miss each other. `started` means the outcome is unknown. `finished` means the tool replied,
   possibly with an error. Approving a repeat can move money twice.
 - **A waiting run waits forever** and holds its session. Decline or cancel it to continue.

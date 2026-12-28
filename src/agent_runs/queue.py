@@ -86,7 +86,13 @@ async def approval_history(
             Session.id != session_id,
             Action.tool == action.tool,
             Action.arguments == action.arguments,
-            Action.status.in_([ActionStatus.STARTED, ActionStatus.FINISHED]),
+            or_(
+                Action.status.in_([ActionStatus.STARTED, ActionStatus.FINISHED]),
+                and_(
+                    Action.status == ActionStatus.APPROVED,
+                    Run.status.in_([RunStatus.QUEUED, RunStatus.RUNNING]),
+                ),
+            ),
         )
         .order_by(Action.created_at.desc(), Action.step.desc())
         .limit(1)

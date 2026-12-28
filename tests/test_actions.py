@@ -245,8 +245,9 @@ async def test_other_chat_match_is_only_shown_to_its_reviewer(
     assert action["previous_actions"] == ([expected] if case == "match" else [])
 
 
-async def test_pending_refund_shows_payment_made_while_waiting(
-    client, db, queue, servers, crm, run_id
+@pytest.mark.parametrize("state", ["approved", "finished", "cancelled"])
+async def test_pending_refund_tracks_matching_approval_in_another_chat(
+    client, db, queue, servers, crm, run_id, state
 ):
     chat = (await client.post("/v1/sessions")).json()["id"]
     retry = await client.post(
@@ -258,20 +259,26 @@ async def test_pending_refund_shows_payment_made_while_waiting(
     await worker.run_once()
     assert (await only_action(client, retry_id))["previous_actions"] == []
     await decide(client, await only_action(client, run_id), True)
-    await worker.run_once()
+    if state == "finished":
+        await worker.run_once()
+    elif state == "cancelled":
+        await client.post(f"/v1/runs/{run_id}/cancel")
     pending = await only_action(client, retry_id)
     previous = pending["previous_actions"]
     decision = await decide(client, pending, not previous)
+    if state == "approved":
+        await worker.run_once()
     await worker.run_once()
     assert crm.refunds == ["A-1"]
-    assert previous == [
+    expected = [
         {
             "tool": "crm__refund",
             "arguments": {"order": "A-1"},
-            "status": "finished",
+            "status": state,
             "other_session": True,
         }
     ]
+    assert previous == ([] if state == "cancelled" else expected)
     assert decision.json()["previous_actions"] == previous
     assert (await only_action(client, retry_id))["previous_actions"] == previous
 
