@@ -19,8 +19,10 @@ from uuid import UUID, uuid4
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from agent_runs.db import Action, ActionStatus, Base, Event, Run, Session
+from agent_runs.agent import UNKNOWN, run_agent
+from agent_runs.db import Action, Base, Database, Event, Run, Session
 from agent_runs.queue import ApprovalNeeded, RunQueue, decide
+from agent_runs.tools import Tools
 
 REQUEST = "Please refund $100 on order A."
 CRASH = 42
@@ -86,6 +88,35 @@ def review(crm: CRM, event: dict[str, Any]) -> bool:
             return answer == "y"
 
 
+class RefundModel:
+    async def reply(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        *,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        last = messages[-1]
+        if last["role"] == "tool":
+            result = json.loads(last["content"])
+            return {"role": "assistant", "content": result.get("error", "Refund sent.")}
+        function = {"name": "refund", "arguments": json.dumps(propose(last["content"]))}
+        return {"role": "assistant", "tool_calls": [{"id": "refund_1", "function": function}]}
+
+
+class RefundTools(Tools):
+    def __init__(self, db: Database, session_id: UUID, crm: CRM) -> None:
+        super().__init__(db, session_id, {})
+        self.crm = crm
+
+    def error_in(self, name: str, arguments: str) -> str | None:
+        return None if name == "refund" else f"Unknown tool: {name}"
+
+    async def call(self, name: str, arguments: str) -> dict[str, Any]:
+        self.crm.refund(**json.loads(arguments))
+        return {"content": "Refund sent."}
+
+
 async def durable_agent(crm: CRM, url: str, session_id: UUID, *, interactive: bool = False) -> None:
     engine = create_async_engine(url)
     db = async_sessionmaker(engine, expire_on_commit=False)
@@ -96,9 +127,10 @@ async def durable_agent(crm: CRM, url: str, session_id: UUID, *, interactive: bo
             tx.add(run)
         claim = await queue.claim()
         assert claim and claim.run_id == run.id
-        args = propose(claim.input)
+        tools = RefundTools(db, session_id, crm)
         try:
-            await queue.start_action(claim, 1, "refund", args, [])
+            await run_agent(RefundModel(), tools, queue, claim, [])
+            raise RuntimeError("Expected a refund approval request")
         except ApprovalNeeded:
             async with db.begin() as tx:
                 event = await tx.scalar(
@@ -106,20 +138,17 @@ async def durable_agent(crm: CRM, url: str, session_id: UUID, *, interactive: bo
                 )
                 data = event.data
             approved = (
-                review(crm, data) if interactive else approve(crm, args, data["previous_actions"])
+                review(crm, data)
+                if interactive
+                else approve(crm, data["arguments"], data["previous_actions"])
             )
             async with db.begin() as tx:
                 action = await tx.get_one(Action, UUID(data["action_id"]))
                 await decide(tx, action, approved)
         claim = await queue.claim()
         assert claim and claim.run_id == run.id
-        status = await queue.start_action(claim, 1, "refund", args, [])
-        if status == ActionStatus.APPROVED:
-            crm.refund(**args)
-            await queue.finish_action(claim, 1)
-        elif status != ActionStatus.DECLINED:
-            raise RuntimeError(status)
-        await queue.succeed(claim, status.value, [])
+        answer, messages = await run_agent(RefundModel(), tools, queue, claim, [])
+        await queue.succeed(claim, answer, messages)
     finally:
         await engine.dispose()
 
@@ -144,7 +173,7 @@ def first_request(path: Path, url: str | None, session_id: UUID, before_payment:
 
 
 async def compare(
-    root: Path, url: str, *, before_payment: bool, interactive: bool = False
+    root: Path, url: str, *, before_payment: bool, interactive: bool = False, resume: bool = False
 ) -> tuple[int, int]:
     engine = create_async_engine(url)
     db = async_sessionmaker(engine, expire_on_commit=False)
@@ -164,12 +193,26 @@ async def compare(
         if process.exitcode != CRASH or crm.paid() != (0 if before_payment else 100):
             raise RuntimeError(f"Unexpected exit {process.exitcode} with ${crm.paid()} paid")
 
-    # Let the dead worker's lease expire. The next poll closes the failed run.
+    # The first worker died inside the tool call. Wait for its lease to expire.
     await asyncio.sleep(1.1)
-    queue = RunQueue(db, lease_seconds=1, max_attempts=1)
-    if await queue.claim() is not None:
-        raise RuntimeError("Unexpected queued run")
-    await engine.dispose()
+    queue = RunQueue(db, lease_seconds=1, max_attempts=2 if resume else 1)
+    try:
+        claim = await queue.claim()
+        if resume:
+            if claim is None or claim.session_id != session_id:
+                raise RuntimeError("Expected to reclaim the interrupted run")
+            paid = right.paid()
+            tools = RefundTools(db, session_id, right)
+            answer, messages = await run_agent(RefundModel(), tools, queue, claim, [])
+            if answer != UNKNOWN["error"] or right.paid() != paid:
+                raise RuntimeError("Recovery must leave the uncertain payment alone")
+            await queue.succeed(claim, answer, messages)
+            print(f"Recovered run: {answer}")
+            print(f"Before the customer asks again: ${paid} paid.")
+        elif claim is not None:
+            raise RuntimeError("Unexpected queued run")
+    finally:
+        await engine.dispose()
 
     simple_agent(left, REQUEST)
     await durable_agent(right, url, session_id, interactive=interactive)
@@ -237,7 +280,9 @@ if __name__ == "__main__":
     parser.add_argument(
         "--interactive", action="store_true", help="Review the repeat requests yourself"
     )
-    interactive = parser.parse_args().interactive
+    parser.add_argument("--resume", action="store_true", help="Resume the interrupted run first")
+    options = parser.parse_args()
+    interactive = options.interactive
     print(f'Customer: "{REQUEST}"')
     with TemporaryDirectory() as directory:
         root = Path(directory)
@@ -246,8 +291,15 @@ if __name__ == "__main__":
                 case = root / when
                 case.mkdir()
                 timing = "" if interactive else f" {when} payment"
-                print(f"\nBoth agents crash{timing}. The customer asks again.")
+                repeat = "" if options.resume else " The customer asks again."
+                print(f"\nBoth agents crash{timing}.{repeat}")
                 left, right = asyncio.run(
-                    compare(case, url, before_payment=when == "before", interactive=interactive)
+                    compare(
+                        case,
+                        url,
+                        before_payment=when == "before",
+                        interactive=interactive,
+                        resume=options.resume,
+                    )
                 )
                 print(f"Total paid: simple agent ${left} | agent-runs ${right}")

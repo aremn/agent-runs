@@ -42,6 +42,19 @@ You review only the repeat requests in agent-runs. Check the ledger and enter `y
 or `n` to decline. Aim for $100 in each case. Try approving both to see what happens
 when a reviewer ignores the earlier payment. All payments are simulated.
 
+### What if another worker picks up the interrupted run?
+
+```bash
+uv run --frozen --no-dev examples/refund_demo.py --resume
+```
+
+By default the first run fails when its worker dies. With `--resume`, the parent process
+claims that same run after the lease expires. The agent loop gives the scripted model
+an unknown outcome and skips the interrupted call. Check the ledger before the customer
+asks again. It still shows $100 after a crash following payment and $0 after a crash
+before payment. The customer's next request starts a new run and needs a new decision.
+Add `--interactive` to make it yourself.
+
 ## How it works
 
 [![CI](https://github.com/aremn/agent-runs/actions/workflows/ci.yml/badge.svg)](https://github.com/aremn/agent-runs/actions/workflows/ci.yml)

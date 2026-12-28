@@ -4,19 +4,31 @@ import pytest
 
 
 @pytest.mark.usefixtures("db")
+@pytest.mark.parametrize("resume", [False, True])
 @pytest.mark.parametrize(
     ("before_payment", "simple_total", "decision"),
     [(False, 200, "($100 paid) and declines"), (True, 100, "($0 paid) and approves")],
 )
 async def test_refund_after_crash(
-    database_url: str, tmp_path: Path, monkeypatch, capsys, before_payment, simple_total, decision
+    database_url: str,
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+    before_payment,
+    simple_total,
+    decision,
+    resume,
 ):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1]))
     from examples.refund_demo import compare
 
-    totals = await compare(tmp_path, database_url, before_payment=before_payment)
+    totals = await compare(tmp_path, database_url, before_payment=before_payment, resume=resume)
     assert totals == (simple_total, 100)
-    assert decision in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert decision in output
+    if resume:
+        assert "Do not repeat it" in output
+        assert f"Before the customer asks again: ${0 if before_payment else 100} paid." in output
 
 
 @pytest.mark.usefixtures("db")
