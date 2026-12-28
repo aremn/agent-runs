@@ -14,7 +14,9 @@ def traffic(monkeypatch):
     return traffic
 
 
-def test_traffic_waits_for_api_before_creating_sessions(traffic, monkeypatch):
+async def test_traffic_waits_for_api_before_creating_sessions(traffic, monkeypatch, client):
+    health = await client.get("/health", headers={"Authorization": ""})
+    health.raise_for_status()
     requests = []
 
     def respond(request, **kwargs):
@@ -22,7 +24,8 @@ def test_traffic_waits_for_api_before_creating_sessions(traffic, monkeypatch):
             requests.append(request)
             if len(requests) == 1:
                 raise URLError(ConnectionRefusedError())
-            return io.BytesIO(b'{"status": "ok"}')
+            assert request == traffic.API + "/health"
+            return io.BytesIO(health.content)
         assert requests == [traffic.API + "/health"] * 2
         assert request.full_url == traffic.API + "/v1/sessions"
         raise RuntimeError("first session")
