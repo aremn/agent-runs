@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from agent_runs.agent import UNKNOWN, run_agent
 from agent_runs.db import Action, Base, Database, Event, Run, RunStatus, Session
-from agent_runs.queue import ApprovalNeeded, RunQueue, decide
+from agent_runs.queue import ApprovalNeeded, RunQueue, approval_history, decide
 from agent_runs.tools import Tools
 
 REQUEST = "Please refund $100 on order A."
@@ -121,38 +121,87 @@ class RefundTools(Tools):
         return {"content": "Refund sent."}
 
 
+async def request_refund(db: Database, queue: RunQueue, crm: CRM, session_id: UUID) -> Event:
+    async with db.begin() as tx:
+        run = Run(session_id=session_id, input=REQUEST, idempotency_key=str(uuid4()))
+        tx.add(run)
+    claim = await queue.claim()
+    assert claim and claim.run_id == run.id
+    try:
+        await run_agent(RefundModel(), RefundTools(db, session_id, crm), queue, claim, [])
+        raise RuntimeError("Expected a refund approval request")
+    except ApprovalNeeded:
+        async with db() as tx:
+            return (
+                await tx.scalars(
+                    select(Event).where(Event.run_id == run.id, Event.type == "approval_needed")
+                )
+            ).one()
+
+
+async def record_decision(db: Database, event: Event, approved: bool) -> None:
+    async with db.begin() as tx:
+        action = await tx.get_one(Action, UUID(event.data["action_id"]))
+        await decide(tx, action, approved)
+
+
+async def finish_refund(db: Database, queue: RunQueue, crm: CRM, run_id: UUID) -> None:
+    claim = await queue.claim()
+    assert claim and claim.run_id == run_id
+    tools = RefundTools(db, claim.session_id, crm)
+    answer, messages = await run_agent(RefundModel(), tools, queue, claim, [])
+    await queue.succeed(claim, answer, messages)
+
+
 async def durable_agent(crm: CRM, url: str, session_id: UUID, *, interactive: bool = False) -> None:
     engine = create_async_engine(url)
     db = async_sessionmaker(engine, expire_on_commit=False)
     queue = RunQueue(db, lease_seconds=1, max_attempts=1)
     try:
+        event = await request_refund(db, queue, crm, session_id)
+        data = event.data
+        approved = (
+            review(crm, data)
+            if interactive
+            else approve(crm, data["arguments"], data["previous_actions"])
+        )
+        await record_decision(db, event, approved)
+        await finish_refund(db, queue, crm, event.run_id)
+    finally:
+        await engine.dispose()
+
+
+async def queued_refund(root: Path, url: str, *, interactive: bool) -> int:
+    engine = create_async_engine(url)
+    db = async_sessionmaker(engine, expire_on_commit=False)
+    queue = RunQueue(db, lease_seconds=10, max_attempts=1)
+    crm = CRM(root / "queued")
+    owner, first, second = str(uuid4()), uuid4(), uuid4()
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
         async with db.begin() as tx:
-            run = Run(session_id=session_id, input=REQUEST, idempotency_key=str(uuid4()))
-            tx.add(run)
-        claim = await queue.claim()
-        assert claim and claim.run_id == run.id
-        tools = RefundTools(db, session_id, crm)
-        try:
-            await run_agent(RefundModel(), tools, queue, claim, [])
-            raise RuntimeError("Expected a refund approval request")
-        except ApprovalNeeded:
-            async with db.begin() as tx:
-                event = await tx.scalar(
-                    select(Event).where(Event.run_id == run.id, Event.type == "approval_needed")
-                )
-                data = event.data
-            approved = (
-                review(crm, data)
-                if interactive
-                else approve(crm, data["arguments"], data["previous_actions"])
-            )
-            async with db.begin() as tx:
-                action = await tx.get_one(Action, UUID(data["action_id"]))
-                await decide(tx, action, approved)
-        claim = await queue.claim()
-        assert claim and claim.run_id == run.id
-        answer, messages = await run_agent(RefundModel(), tools, queue, claim, [])
-        await queue.succeed(claim, answer, messages)
+            tx.add_all([Session(id=first, owner=owner), Session(id=second, owner=owner)])
+        one = await request_refund(db, queue, crm, first)
+        two = await request_refund(db, queue, crm, second)
+        print(f"Chat 2 when opened: {len(two.data['previous_actions'])} earlier attempts.")
+        await record_decision(db, one, True)
+        async with db() as tx:
+            action = await tx.get_one(Action, UUID(two.data["action_id"]))
+            history = await approval_history(tx, second, action)
+        queued = any(item["status"] == "approved" for item in history)
+        if queued:
+            print("Chat 2 after refresh: chat 1 is approved and can still send $100.")
+        if interactive:
+            approved = review(crm, {**two.data, "previous_actions": history})
+        else:
+            print(f"Payment ledger: ${crm.paid()} paid on order A.")
+            approved = not queued
+            print("Reviewer approves chat 2." if approved else "Reviewer declines chat 2.")
+        await record_decision(db, two, approved)
+        await finish_refund(db, queue, crm, one.run_id)
+        await finish_refund(db, queue, crm, two.run_id)
+        return crm.paid()
     finally:
         await engine.dispose()
 
@@ -311,12 +360,19 @@ if __name__ == "__main__":
     )
     parser.add_argument("--resume", action="store_true", help="Resume the interrupted run first")
     parser.add_argument("--new-chat", action="store_true", help="Retry in a new conversation")
+    parser.add_argument("--queued", action="store_true", help="Review two chats before payment")
     options = parser.parse_args()
+    if options.queued and (options.resume or options.new_chat):
+        parser.error("--queued is a separate scenario. It only accepts --interactive.")
     interactive = options.interactive
     print(f'Customer: "{REQUEST}"')
     with TemporaryDirectory() as directory:
         root = Path(directory)
         with postgres(root) as url:
+            if options.queued:
+                paid = asyncio.run(queued_refund(root, url, interactive=interactive))
+                print(f"Total paid after both chats finish: ${paid}")
+                raise SystemExit
             for when in ("after", "before"):
                 case = root / when
                 case.mkdir()

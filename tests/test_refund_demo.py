@@ -79,3 +79,20 @@ async def test_same_order_in_new_chat(
     assert totals == (200, 100)
     if interactive:
         assert "Payment ledger: $100 paid on order A." in output
+
+
+@pytest.mark.usefixtures("db")
+@pytest.mark.parametrize(("answer", "total"), [(None, 100), ("n", 100), ("y", 200)])
+async def test_queued_payment_before_second_decision(
+    database_url: str, tmp_path: Path, monkeypatch, capsys, answer, total
+):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1]))
+    from examples.refund_demo import queued_refund
+
+    monkeypatch.setattr("builtins.input", lambda prompt: answer)
+    paid = await queued_refund(tmp_path, database_url, interactive=answer is not None)
+    output = capsys.readouterr().out
+    assert "Chat 2 when opened: 0 earlier attempts" in output
+    assert "Chat 2 after refresh: chat 1 is approved" in output
+    assert "Payment ledger: $0 paid" in output
+    assert paid == total

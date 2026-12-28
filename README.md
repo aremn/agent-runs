@@ -66,6 +66,21 @@ The reviewer sees a matching attempt in another chat and checks the ledger. If t
 happened before payment, the reviewer approves and both agents pay $100.
 Add `--interactive` to decide yourself. Two identical partial refunds can be legitimate.
 
+### Can a refund be a duplicate when the ledger shows $0?
+
+```bash
+uv run --frozen --no-dev examples/refund_demo.py --queued --interactive
+```
+
+The same request arrives in two chats. Both reviews open before anyone approves a
+payment. Chat 1 gets approved while the worker is paused. Refreshing chat 2 now
+shows the pending payment even though the ledger is empty.
+
+Choose `n` to decline the second request or `y` to approve it. The worker then
+processes both decisions. **The customer receives $100 with `n` or $200 with `y`.**
+Without `--interactive`, the scripted reviewer declines the repeat. The warning
+doesn't block a second approval.
+
 ## How it works
 
 [![CI](https://github.com/aremn/agent-runs/actions/workflows/ci.yml/badge.svg)](https://github.com/aremn/agent-runs/actions/workflows/ci.yml)
