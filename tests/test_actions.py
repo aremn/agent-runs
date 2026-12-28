@@ -245,6 +245,37 @@ async def test_other_chat_match_is_only_shown_to_its_reviewer(
     assert action["previous_actions"] == ([expected] if case == "match" else [])
 
 
+async def test_pending_refund_shows_payment_made_while_waiting(
+    client, db, queue, servers, crm, run_id
+):
+    chat = (await client.post("/v1/sessions")).json()["id"]
+    retry = await client.post(
+        f"/v1/sessions/{chat}/runs", json={"input": "Refund"}, headers={"Idempotency-Key": "k"}
+    )
+    retry_id = retry.json()["id"]
+    worker = Worker(db, queue, ScriptedModel(REFUND, REFUND, say("Paid"), say("Done")), 30, servers)
+    await worker.run_once()
+    await worker.run_once()
+    assert (await only_action(client, retry_id))["previous_actions"] == []
+    await decide(client, await only_action(client, run_id), True)
+    await worker.run_once()
+    pending = await only_action(client, retry_id)
+    previous = pending["previous_actions"]
+    decision = await decide(client, pending, not previous)
+    await worker.run_once()
+    assert crm.refunds == ["A-1"]
+    assert previous == [
+        {
+            "tool": "crm__refund",
+            "arguments": {"order": "A-1"},
+            "status": "finished",
+            "other_session": True,
+        }
+    ]
+    assert decision.json()["previous_actions"] == previous
+    assert (await only_action(client, retry_id))["previous_actions"] == previous
+
+
 async def test_two_refunds_in_one_reply_can_be_approved_separately(
     client, db, queue, servers, crm, run_id
 ):

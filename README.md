@@ -247,6 +247,13 @@ curl -X POST localhost:8000/v1/actions/ACTION_ID/decision -H "$AUTH" \
   -H "Content-Type: application/json" -d '{"approved": true}'
 ```
 
+If two chats request the same refund before either is approved, both initial
+`approval_needed` events can show empty histories. Approve one, wait for the payment,
+then fetch the second run's actions again. While it waits, each GET refreshes
+`previous_actions` so you can see the matching call with `other_session: true`.
+Check the ledger before deciding. The decision records the history at that point.
+Two reviewers can still approve at the same time.
+
 An approved action is marked as started before the call. If the worker is killed after that, the
 next one sees the mark and cannot know whether the refund happened, so it does not try again. In a
 live check with `gemini-3.5-flash` the worker was killed right after the refund. The demo CRM

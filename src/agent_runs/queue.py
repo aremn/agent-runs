@@ -72,7 +72,7 @@ async def _previous_actions(
     return [dict(row) for row in (await tx.execute(query)).mappings()]
 
 
-async def _approval_history(
+async def approval_history(
     tx: AsyncSession, session_id: UUID, action: Action
 ) -> list[dict[str, Any]]:
     previous = await _previous_actions(tx, session_id)
@@ -193,7 +193,7 @@ class RunQueue:
                 "tool": tool,
                 "arguments": arguments,
                 "read_before": read_before,
-                "previous_actions": await _approval_history(tx, run.session_id, action),
+                "previous_actions": await approval_history(tx, run.session_id, action),
             }
             tx.add(Event(run_id=run.id, type="approval_needed", data=data))
         raise ApprovalNeeded
@@ -237,7 +237,11 @@ async def decide(tx: AsyncSession, action: Action, approved: bool) -> None:
     action.status = ActionStatus.APPROVED if approved else ActionStatus.DECLINED
     action.decided_at = func.now()
     run.status = RunStatus.QUEUED
-    tx.add(Event(run_id=run.id, type=action.status, data={"action_id": str(action.id)}))
+    data = {
+        "action_id": str(action.id),
+        "previous_actions": await approval_history(tx, run.session_id, action),
+    }
+    tx.add(Event(run_id=run.id, type=action.status, data=data))
 
 
 def _action(claim: Claim, step: int) -> Select[tuple[Action]]:

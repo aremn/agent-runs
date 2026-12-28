@@ -70,7 +70,8 @@ class ActionOut(BaseModel):
     previous_actions: list[dict[str, Any]] | None = Field(
         default=None,
         description="Earlier calls in this session plus the latest exact tool and argument match "
-        "in another session of this owner (other_session=true) at approval time. Started means "
+        "in another session of this owner (other_session=true). Refreshed while waiting, "
+        "then recorded at decision time. Started means "
         "the outcome is unknown. Finished means the tool returned, possibly with an error.",
     )
 
@@ -232,7 +233,9 @@ async def cancel_run(run_id: UUID, db: Db, owner: Owner) -> Run:
 
 async def _approvals(tx: AsyncSession, run_id: UUID) -> dict[str, list[dict[str, Any]]]:
     events = await tx.scalars(
-        select(Event.data).where(Event.run_id == run_id, Event.type == "approval_needed")
+        select(Event.data)
+        .where(Event.run_id == run_id, Event.type.in_(["approval_needed", "approved", "declined"]))
+        .order_by(Event.id)
     )
     return {e["action_id"]: e["previous_actions"] for e in events if "previous_actions" in e}
 
@@ -241,14 +244,19 @@ async def _approvals(tx: AsyncSession, run_id: UUID) -> dict[str, list[dict[str,
 async def list_actions(run_id: UUID, db: Db, owner: Owner) -> list[ActionOut]:
     """Every call that needed an approval, with the decision."""
     async with db() as tx:
-        await owned_run(tx, run_id, owner)
+        run = await owned_run(tx, run_id, owner)
         actions = await tx.scalars(
             select(Action).where(Action.run_id == run_id).order_by(Action.step)
         )
         approvals = await _approvals(tx, run_id)
-        result = [ActionOut.model_validate(action) for action in actions]
-        for item in result:
-            item.previous_actions = approvals.get(str(item.id))
+        result = []
+        for action in actions:
+            item = ActionOut.model_validate(action)
+            if run.status == RunStatus.WAITING and action.status == ActionStatus.WAITING:
+                item.previous_actions = await queue.approval_history(tx, run.session_id, action)
+            else:
+                item.previous_actions = approvals.get(str(item.id))
+            result.append(item)
         return result
 
 
