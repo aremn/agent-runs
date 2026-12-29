@@ -41,6 +41,10 @@ jobs:
       COMPOSE_FILE: docker-compose.yml:tests/smoke/compose.yml
     steps:
       - uses: actions/checkout@v4
+      - name: The refund demo from the README
+        run: |
+          docker build -f examples/refund.Dockerfile -t refund-demo .
+          docker run --rm refund-demo | tee /dev/stderr | grep -F 'simple agent $200 | agent-runs $100'
       - run: cp .env.example .env
       - run: docker compose up --build --detach
       - run: curl --fail --retry 20 --retry-all-errors --retry-delay 1 localhost:8000/health

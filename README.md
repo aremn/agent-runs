@@ -1,17 +1,19 @@
 # agent-runs
 
-An agent sends a $100 refund and crashes before the customer gets a reply.
-The customer asks again and could get paid twice.
-Even in a new chat, agent-runs can show the earlier attempt so a reviewer can check the payment and decline the duplicate.
+A support agent sends a customer $100 back and crashes before it can say so. The customer asks
+again. The agent has no memory of the first payment, so the customer gets $200.
 
-## Try it without API keys
+agent-runs writes down every such action before it happens. When the refund is requested again,
+the person who approves it sees the earlier attempt, checks the payments and says no.
 
-With [uv](https://docs.astral.sh/uv/) and PostgreSQL 17 server tools
-(`initdb`, `postgres`, `pg_isready`, `pg_ctl`) on your PATH, run as a regular user from the repository root.
-The demo starts and removes its own temporary database.
+## See it happen
+
+No API keys needed. The model and the payments are simulated, the crash is real: the process is
+killed in the middle of the refund. With Docker:
 
 ```bash
-uv run --frozen --no-dev examples/refund_demo.py
+docker build -f examples/refund.Dockerfile -t refund-demo .
+docker run --rm refund-demo
 ```
 
 ```text
@@ -26,60 +28,35 @@ agent-runs: reviewer sees an earlier attempt, checks the ledger ($0 paid) and ap
 Total paid: simple agent $100 | agent-runs $100
 ```
 
-Each scenario starts with a fresh $300 order that allows partial refunds. Both agents use the
-same scripted request and reviewer. The simple agent loses the unfinished chat turn, so the
-reviewer approves the request again. With agent-runs, the reviewer sees a previous attempt
-marked `started` in both cases. Only the payment ledger tells them whether the money went out.
-**A reviewer can still approve a second payment.**
+The simple agent keeps only finished replies, as many chats do, so the crash erases its first
+attempt. The second case shows why the repeat is not just blocked: sometimes the money never left,
+and the customer is still waiting for it.
 
-To make the two decisions yourself, run:
+**Now be the reviewer.** Enter `y` to pay or `n` to decline, and try to end with $100 both times:
 
 ```bash
-uv run --frozen --no-dev examples/refund_demo.py --interactive
+docker run --rm -it refund-demo --interactive
 ```
 
-You review only the repeat requests in agent-runs. Check the ledger and enter `y` to pay
-or `n` to decline. Aim for $100 in each case. Try approving both to see what happens
-when a reviewer ignores the earlier payment. All payments are simulated.
+Other ways to pay twice. Add `--interactive` to any of them to decide yourself:
 
-### What if another worker picks up the interrupted run?
+| Option | What happens | What the reviewer sees |
+| --- | --- | --- |
+| `--new-chat` | The customer asks again in a new chat. | The attempt from the other chat. |
+| `--resume` | Another worker picks up the interrupted run first. It does not repeat the payment, because it cannot know whether the money left. | The interrupted attempt, when the customer asks again. |
+| `--queued` | Two chats ask for the same refund, and nothing is paid yet. | The refund approved in the other chat, although the ledger still shows $0. |
+
+**agent-runs warns, a person decides.** It does not block a second payment: two equal partial
+refunds on one order can both be right, and a reviewer can still approve a duplicate. To rule it
+out, give each refund an ID and have the payment provider reject a repeated one.
+
+Without Docker you need [uv](https://docs.astral.sh/uv/) and the PostgreSQL 17 server tools
+(`initdb`, `postgres`, `pg_isready`, `pg_ctl`) on your PATH. The demo starts and removes its own
+temporary database:
 
 ```bash
-uv run --frozen --no-dev examples/refund_demo.py --resume
+uv run --frozen --no-dev examples/refund_demo.py
 ```
-
-By default the first run fails when its worker dies. With `--resume`, the parent process
-claims that same run after the lease expires. The agent loop gives the scripted model
-an unknown outcome and skips the interrupted call. Check the ledger before the customer
-asks again. It still shows $100 after a crash following payment and $0 after a crash
-before payment. The customer's next request starts a new run and needs a new decision.
-Add `--interactive` to make it yourself.
-
-### What if the customer opens a new chat?
-
-```bash
-uv run --frozen --no-dev examples/refund_demo.py --new-chat
-```
-
-After a crash following payment, **the simple agent pays $200 and agent-runs pays $100**.
-The reviewer sees a matching attempt in another chat and checks the ledger. If the crash
-happened before payment, the reviewer approves and both agents pay $100.
-Add `--interactive` to decide yourself. Two identical partial refunds can be legitimate.
-
-### Can a refund be a duplicate when the ledger shows $0?
-
-```bash
-uv run --frozen --no-dev examples/refund_demo.py --queued --interactive
-```
-
-The same request arrives in two chats. Both reviews open before anyone approves a
-payment. Chat 1 gets approved while the worker is paused. Refreshing chat 2 now
-shows the pending payment even though the ledger is empty.
-
-Choose `n` to decline the second request or `y` to approve it. The worker then
-processes both decisions. **The customer receives $100 with `n` or $200 with `y`.**
-Without `--interactive`, the scripted reviewer declines the repeat. The warning
-doesn't block a second approval.
 
 ## How it works
 
@@ -262,17 +239,10 @@ curl -X POST localhost:8000/v1/actions/ACTION_ID/decision -H "$AUTH" \
   -H "Content-Type: application/json" -d '{"approved": true}'
 ```
 
-If two chats request the same refund before either is approved, both initial
-`approval_needed` events can show empty histories. Pause the worker, approve one,
-then fetch the second run's actions again. Look for `other_session: true` and
-`status: "approved"` in `previous_actions`. The first payment can still go through
-even if the ledger shows zero. Restart the worker and check the ledger before deciding.
-Each GET refreshes the history while waiting. The decision records it at that point.
-Two reviewers can still approve at the same time.
-
-Try three chats with the same refund. Complete the second refund, pause the worker,
-then approve the first. Refresh the third request. You should see both `finished`
-and `approved`. Even if the ledger shows one payment, another is queued.
+While an action waits, each `GET` of the actions refreshes `previous_actions`. A match from another
+chat of the same owner has `other_session: true`. Its status is `approved` when that payment is
+still queued, so the ledger can show $0 and the money can still go out. Two reviewers who approve
+at the same moment can still miss each other.
 
 An approved action is marked as started before the call. If the worker is killed after that, the
 next one sees the mark and cannot know whether the refund happened, so it does not try again. In a
