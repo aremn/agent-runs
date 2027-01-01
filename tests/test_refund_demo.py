@@ -36,13 +36,30 @@ async def test_refund_after_crash(
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1]))
     from examples.refund_demo import compare
 
-    totals = await compare(tmp_path, database_url, before_payment=before_payment, resume=resume)
+    timing = "before" if before_payment else "after"
+    totals = await compare(tmp_path, database_url, timing=timing, resume=resume)
     assert totals == (simple_total, 100)
     output = capsys.readouterr().out
     assert decision in output
     if resume:
         assert "Do not repeat it" in output
         assert f"Before the customer asks again: ${0 if before_payment else 100} paid." in output
+
+
+@pytest.mark.usefixtures("db")
+async def test_recovery_can_answer_from_the_saved_payment_reply(
+    database_url: str, tmp_path: Path, monkeypatch, capsys
+):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1]))
+    from examples.refund_demo import compare
+
+    monkeypatch.setattr("builtins.input", lambda prompt: "n")
+    totals = await compare(tmp_path, database_url, timing="saved", resume=True, interactive=True)
+    output = capsys.readouterr().out
+    assert "Recovered run: Refunded $100 on order A." in output
+    assert "Before the customer asks again: $100 paid." in output
+    assert "(finished)" in output
+    assert totals == (200, 100)
 
 
 @pytest.mark.usefixtures("db")
@@ -55,7 +72,8 @@ async def test_reviewer_can_override_scripted_decision(
 
     answers = iter(["", answer])
     monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
-    _, paid = await compare(tmp_path, database_url, before_payment=before_payment, interactive=True)
+    timing = "before" if before_payment else "after"
+    _, paid = await compare(tmp_path, database_url, timing=timing, interactive=True)
     output = capsys.readouterr().out
     assert "Earlier attempt: refund" in output and "(started)" in output
     assert f"Payment ledger: ${0 if before_payment else 100} paid on order A." in output
@@ -72,7 +90,7 @@ async def test_same_order_in_new_chat(
 
     monkeypatch.setattr("builtins.input", lambda prompt: "n")
     totals = await compare(
-        tmp_path, database_url, before_payment=False, new_chat=True, interactive=interactive
+        tmp_path, database_url, timing="after", new_chat=True, interactive=interactive
     )
     output = capsys.readouterr().out
     assert "attempt in another chat" in output

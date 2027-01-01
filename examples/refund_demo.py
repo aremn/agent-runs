@@ -13,7 +13,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
@@ -26,23 +26,32 @@ from agent_runs.tools import Tools
 
 REQUEST = "Please refund $100 on order A."
 CRASH = 42
+Timing = Literal["before", "after", "saved"]
 
 
 class CRM:
     """One $300 order. Partial refunds are allowed up to the remaining balance."""
 
-    def __init__(self, ledger: Path):
+    def __init__(self, ledger: Path, crash_at: Timing | None = None):
         self.ledger = ledger
+        self.crash_at = crash_at
         ledger.touch(exist_ok=True)
+
+    def crash_if(self, point: Timing) -> None:
+        if self.crash_at == point:
+            os._exit(CRASH)  # No cleanup or opportunity to write anything else.
 
     def paid(self) -> int:
         return sum(map(int, self.ledger.read_text().splitlines()))
 
-    def refund(self, order: str, dollars: int) -> None:
+    def refund(self, order: str, dollars: int) -> str:
         if order != "A" or not 0 < dollars <= 300 - self.paid():
             raise ValueError("Invalid refund")
+        self.crash_if("before")
         with self.ledger.open("a") as payments:
             print(dollars, file=payments)
+        self.crash_if("after")
+        return f"Refunded ${dollars} on order {order}."
 
 
 def propose(request: str) -> dict[str, Any]:
@@ -74,6 +83,7 @@ def simple_agent(crm: CRM, request: str) -> None:
     previous = json.loads(history.read_text()) if history.exists() else []
     if approve(crm, args, previous):
         crm.refund(**args)
+        crm.crash_if("saved")  # This agent has no checkpoint before the final reply.
         previous.append({"tool": "refund", "arguments": args})
         history.write_text(json.dumps(previous))
 
@@ -103,7 +113,7 @@ class RefundModel:
         last = messages[-1]
         if last["role"] == "tool":
             result = json.loads(last["content"])
-            return {"role": "assistant", "content": result.get("error", "Refund sent.")}
+            return {"role": "assistant", "content": result.get("error") or result["content"]}
         function = {"name": "refund", "arguments": json.dumps(propose(last["content"]))}
         return {"role": "assistant", "tool_calls": [{"id": "refund_1", "function": function}]}
 
@@ -117,8 +127,7 @@ class RefundTools(Tools):
         return None if name == "refund" else f"Unknown tool: {name}"
 
     async def call(self, name: str, arguments: str) -> dict[str, Any]:
-        self.crm.refund(**json.loads(arguments))
-        return {"content": "Refund sent."}
+        return {"content": self.crm.refund(**json.loads(arguments))}
 
 
 async def request_refund(db: Database, queue: RunQueue, crm: CRM, session_id: UUID) -> Event:
@@ -150,6 +159,7 @@ async def finish_refund(db: Database, queue: RunQueue, crm: CRM, run_id: UUID) -
     assert claim and claim.run_id == run_id
     tools = RefundTools(db, claim.session_id, crm)
     answer, messages = await run_agent(RefundModel(), tools, queue, claim, [])
+    crm.crash_if("saved")
     await queue.succeed(claim, answer, messages)
 
 
@@ -213,19 +223,8 @@ async def queued_refund(root: Path, url: str, *, interactive: bool) -> int:
         await engine.dispose()
 
 
-class CrashingCRM(CRM):
-    def __init__(self, ledger: Path, before_payment: bool):
-        super().__init__(ledger)
-        self.before_payment = before_payment
-
-    def refund(self, order: str, dollars: int) -> None:
-        if not self.before_payment:
-            super().refund(order, dollars)
-        os._exit(CRASH)  # no reply, no cleanup, no opportunity to mark the action finished
-
-
-def first_request(path: Path, url: str | None, session_id: UUID, before_payment: bool) -> None:
-    crm = CrashingCRM(path, before_payment)
+def first_request(path: Path, url: str | None, session_id: UUID, timing: Timing) -> None:
+    crm = CRM(path, timing)
     if url is None:
         simple_agent(crm, REQUEST)
     else:
@@ -236,7 +235,7 @@ async def compare(
     root: Path,
     url: str,
     *,
-    before_payment: bool,
+    timing: Timing,
     interactive: bool = False,
     resume: bool = False,
     new_chat: bool = False,
@@ -253,11 +252,11 @@ async def compare(
     left, right = CRM(root / "simple"), CRM(root / "durable")
     for crm, database in [(left, None), (right, url)]:
         process = multiprocessing.get_context("spawn").Process(
-            target=first_request, args=(crm.ledger, database, session_id, before_payment)
+            target=first_request, args=(crm.ledger, database, session_id, timing)
         )
         process.start()
         process.join()
-        if process.exitcode != CRASH or crm.paid() != (0 if before_payment else 100):
+        if process.exitcode != CRASH or crm.paid() != (0 if timing == "before" else 100):
             raise RuntimeError(f"Unexpected exit {process.exitcode} with ${crm.paid()} paid")
 
     queue = RunQueue(db, lease_seconds=1, max_attempts=2 if resume else 1)
@@ -278,8 +277,9 @@ async def compare(
             paid = right.paid()
             tools = RefundTools(db, session_id, right)
             answer, messages = await run_agent(RefundModel(), tools, queue, claim, [])
-            if answer != UNKNOWN["error"] or right.paid() != paid:
-                raise RuntimeError("Recovery must leave the uncertain payment alone")
+            expected_reply = "Refunded $100 on order A." if timing == "saved" else UNKNOWN["error"]
+            if answer != expected_reply or right.paid() != paid:
+                raise RuntimeError(f"Unexpected recovery: {answer}, ${right.paid()} paid")
             await queue.succeed(claim, answer, messages)
             print(f"Recovered run: {answer}")
             print(f"Before the customer asks again: ${paid} paid.")
@@ -380,17 +380,22 @@ if __name__ == "__main__":
                 paid = asyncio.run(queued_refund(root, url, interactive=interactive))
                 print(f"Total paid after both chats finish: ${paid}")
                 raise SystemExit
-            for when in ("after", "before"):
+            cases: list[Timing] = ["after", "before"]
+            if options.resume:
+                cases.append("saved")
+            for when in cases:
                 case = root / when
                 case.mkdir()
                 timing = "" if interactive else f" {when} payment"
+                if when == "saved":
+                    timing = " after the payment reply, before answering the customer"
                 repeat = "" if options.resume or options.new_chat else " The customer asks again."
                 print(f"\nBoth agents crash{timing}.{repeat}")
                 left, right = asyncio.run(
                     compare(
                         case,
                         url,
-                        before_payment=when == "before",
+                        timing=when,
                         interactive=interactive,
                         resume=options.resume,
                         new_chat=options.new_chat,

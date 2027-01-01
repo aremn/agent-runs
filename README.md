@@ -43,8 +43,14 @@ Other ways to pay twice. Add `--interactive` to any of them to decide yourself:
 | Option | What happens | What the reviewer sees |
 | --- | --- | --- |
 | `--new-chat` | The customer asks again in a new chat. | The attempt from the other chat. |
-| `--resume` | Another worker picks up the interrupted run first. It does not repeat the payment, because it cannot know whether the money left. | The interrupted attempt, when the customer asks again. |
+| `--resume` | Another worker finishes the interrupted run without repeating the payment. | The earlier attempt and whether the service saved the payment reply. |
 | `--queued` | Two reviewers open the same refund before either approves it. | The first approval goes through. The second reviewer must look again, even though the ledger still shows $0. |
+
+Run `docker run --rm refund-demo --resume` to see why the timing matters. In the first two
+cases the worker has no payment receipt and asks the customer to check. In the third, the
+worker saved the receipt but crashed before answering the customer. Its replacement answers
+“Refunded $100 on order A.” The ledger shows $100 before the customer asks again. Only that
+new request needs another decision.
 
 Try `docker run --rm -it refund-demo --queued --interactive`. You are the second reviewer.
 Enter `y`. The other approval arrived first, so yours is blocked. Now you can see the pending
