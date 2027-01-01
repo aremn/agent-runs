@@ -249,6 +249,10 @@ curl -X POST localhost:8000/v1/actions/ACTION_ID/decision -H "$AUTH" \
   -H "Content-Type: application/json" -d '{"approved": true}'
 ```
 
+The `approval_needed` event on `/v1/runs/$RUN/events` shows the customer's exact `request`
+alongside the proposed action and `previous_actions`. If the customer asks “Has my refund gone
+through?” and the agent proposes another payment, the reviewer can spot the mismatch immediately.
+
 While an action waits, each `GET` of the actions refreshes `previous_actions`. A match from another
 chat of the same owner has `other_session: true`. Its status is `approved` when that payment is
 still queued, so the ledger can show $0 and the money can still go out.

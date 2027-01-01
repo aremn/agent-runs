@@ -215,6 +215,7 @@ class RunQueue:
             run.status, run.lease_until = RunStatus.WAITING, None
             data = {
                 "action_id": str(action.id),
+                "request": run.input,
                 "tool": tool,
                 "arguments": arguments,
                 "read_before": read_before,

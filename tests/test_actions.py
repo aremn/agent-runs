@@ -247,7 +247,8 @@ async def test_retry_shows_the_previous_refund(
     assert crm.refunds == ["A-1"]
 
     url = f"/v1/sessions/{session_id}/runs"
-    retry = await client.post(url, json={"input": "Refund"}, headers={"Idempotency-Key": "new"})
+    request = "Has my refund for A-1 gone through?"
+    retry = await client.post(url, json={"input": request}, headers={"Idempotency-Key": "new"})
     retry_id = retry.json()["id"]
     # Even if the model repeats the call, a person can spot it before approving.
     again = ScriptedModel(REFUND, say("Done"))
@@ -266,6 +267,13 @@ async def test_retry_shows_the_previous_refund(
         }
     ]
     assert json.loads(again.requests[0][-2]["content"]) == {"previous_actions": previous}
+
+    # A reviewer following the event stream must see that the user only asked for a status.
+    events = (await client.get(f"/v1/runs/{retry_id}/events")).text
+    notice = json.loads(events.split("event: approval_needed\ndata: ")[1].splitlines()[0])
+    assert notice["action_id"] == action["id"]
+    assert notice["request"] == request
+    assert notice["previous_actions"] == previous
 
 
 @pytest.mark.parametrize("case", ["match", "other_owner", "other_order"])
