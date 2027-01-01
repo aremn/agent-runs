@@ -6,10 +6,14 @@ from contextlib import AsyncExitStack
 from typing import Any, Self
 from uuid import UUID
 
+from jsonschema.protocols import Validator
+from jsonschema.validators import validator_for
 from mcp import Client
 from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 from mcp.types import TextContent
 from pydantic import BaseModel, ConfigDict, ValidationError
+from referencing import Registry
+from referencing.exceptions import Unresolvable
 from sqlalchemy import select
 
 from agent_runs.db import Database, File
@@ -55,7 +59,7 @@ class Tools:
         self._session_id = session_id
         self._servers = servers
         self._stack = AsyncExitStack()
-        self._remote: dict[str, tuple[Client, str]] = {}
+        self._remote: dict[str, tuple[Client, str, Validator]] = {}
         self._read_only = set(FILE_TOOLS)
         self.schemas = [
             _schema(name, args.__doc__, args.model_json_schema())
@@ -93,7 +97,11 @@ class Tools:
             for tool in page.tools:
                 # Prefixed, so two servers can have tools with the same name.
                 full_name = f"{name}__{tool.name}"
-                self._remote[full_name] = client, tool.name
+                validator = validator_for(tool.input_schema)
+                validator.check_schema(tool.input_schema)
+                # Resolve local references without fetching URLs supplied by a server.
+                inputs = validator(tool.input_schema, registry=Registry())
+                self._remote[full_name] = client, tool.name, inputs
                 self.schemas.append(_schema(full_name, tool.description, tool.input_schema))
                 if tool.name in server.read_only:
                     self._read_only.add(full_name)
@@ -119,6 +127,14 @@ class Tools:
             return "Arguments must be a JSON object"
         if NUL.search(text):
             return "Arguments cannot contain NUL characters"
+        if name in self._remote:
+            _, _, inputs = self._remote[name]
+            try:
+                error = next(inputs.iter_errors(parsed), None)
+            except Unresolvable as exc:
+                raise AgentError(f"Invalid input schema for tool: {name}") from exc
+            if error is not None:
+                return f"Invalid arguments at {error.json_path}: {error.message}"
         return None
 
     def needs_approval(self, name: str) -> bool:
@@ -127,7 +143,7 @@ class Tools:
     async def call(self, name: str, arguments: str) -> dict[str, Any]:
         if name in FILE_TOOLS:
             return await self._call_file_tool(name, arguments)
-        client, remote_name = self._remote[name]
+        client, remote_name, _ = self._remote[name]
         result = await client.call_tool(remote_name, json.loads(arguments))
         text = "\n".join(part.text for part in result.content if isinstance(part, TextContent))
         if result.is_error:

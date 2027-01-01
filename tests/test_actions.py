@@ -108,39 +108,44 @@ def tool_result(model, request=-1):
     return json.loads(model.requests[request][-1]["content"])
 
 
-async def test_demo_crm_rejects_refund_variants_that_miss_the_history(
-    client, db, queue, monkeypatch
+async def test_corrected_refund_shows_payment_from_another_chat(
+    client, db, queue, monkeypatch, run_id
 ):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1]))
     from examples.crm import ORDERS, server
 
     order = ORDERS["A-1001"].model_copy()
     monkeypatch.setitem(ORDERS, order.id, order)
+
+    def refund(amount, **extra):
+        args = {"order_id": order.id, "amount_eur": amount, **extra}
+        return call("crm__refund_order", json.dumps(args))
+
     async with serve(server) as remote:
-        for args, expected_error in (
-            ({"amount_eur": 20}, None),
-            ({"amount_eur": "20"}, "amount_eur"),
-            ({"amount_eur": 20, "currency": "EUR"}, "only order_id and amount_eur"),
-        ):
-            chat = (await client.post("/v1/sessions")).json()["id"]
-            run = await client.post(
-                f"/v1/sessions/{chat}/runs",
-                json={"input": "Refund 20 EUR of order A-1001."},
-                headers={"Idempotency-Key": "refund"},
-            )
-            refund = call("crm__refund_order", json.dumps({"order_id": order.id, **args}))
-            model = ScriptedModel(refund, say("Done"))
-            worker = Worker(db, queue, model, 30, {"crm": remote})
-            await worker.run_once()
-            action = await only_action(client, run.json()["id"])
-            assert action["previous_actions"] == []
-            assert (await decide(client, action, True)).status_code == 200
-            await worker.run_once()
-            assert order.refunded_eur == 20
-            if expected_error:
-                assert expected_error in tool_result(model)["error"]
-            else:
-                assert tool_result(model)["content"]["refunded_eur"] == 20
+        model = ScriptedModel(
+            refund(20.0), say("Paid"), refund("20"), refund(20, currency="EUR"), refund(20)
+        )
+        worker = Worker(db, queue, model, 30, {"crm": remote})
+        await worker.run_once()
+        first = await only_action(client, run_id)
+        assert (await decide(client, first, True)).status_code == 200
+        await worker.run_once()
+        assert order.refunded_eur == 20
+
+        chat = (await client.post("/v1/sessions")).json()["id"]
+        retry = await client.post(
+            f"/v1/sessions/{chat}/runs",
+            json={"input": "Refund 20 EUR of order A-1001."},
+            headers={"Idempotency-Key": "refund"},
+        )
+        await worker.run_once()
+        second = await only_action(client, retry.json()["id"])
+        assert second["arguments"] == first["arguments"]
+        assert "amount_eur" in tool_result(model, -2)["error"]
+        assert "currency" in tool_result(model)["error"]
+        (previous,) = second["previous_actions"]
+        assert previous["action_id"] == first["id"]
+        assert order.refunded_eur == 20
 
 
 @pytest.mark.parametrize("pause", ["crash", "approval"])
@@ -583,10 +588,14 @@ async def test_arguments_that_cannot_be_stored_go_back_to_the_model(
     assert (await client.get(f"/v1/runs/{run_id}")).json()["status"] == "succeeded"
 
 
-async def test_a_bad_call_is_returned_before_anyone_is_asked(client, db, queue, servers, run_id):
-    model = ScriptedModel(call("crm__refund", "{"), call("crm__refund", "[]"), say("Sorry"))
+@pytest.mark.parametrize("arguments", ["{", "[]", "{}", '{"order": 1}'])
+async def test_a_bad_call_is_returned_before_anyone_is_asked(
+    client, db, queue, servers, run_id, arguments
+):
+    model = ScriptedModel(call("crm__refund", arguments), say("Sorry"))
     await Worker(db, queue, model, 30, servers).run_once()
     assert (await client.get(f"/v1/runs/{run_id}/actions")).json() == []
+    assert "error" in tool_result(model)
 
 
 async def test_an_unavailable_server_fails_the_run(client, db, queue, run_id):
