@@ -40,6 +40,7 @@ async def test_refund_after_crash(
     totals = await compare(tmp_path, database_url, timing=timing, resume=resume)
     assert totals == (simple_total, 100)
     output = capsys.readouterr().out
+    assert "earlier attempt (started)" in output
     assert decision in output
     if resume:
         assert "Do not repeat it" in output
@@ -47,18 +48,27 @@ async def test_refund_after_crash(
 
 
 @pytest.mark.usefixtures("db")
+@pytest.mark.parametrize("interactive", [False, True])
 async def test_recovery_can_answer_from_the_saved_payment_reply(
-    database_url: str, tmp_path: Path, monkeypatch, capsys
+    database_url: str, tmp_path: Path, monkeypatch, capsys, interactive
 ):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1]))
     from examples.refund_demo import compare
 
-    monkeypatch.setattr("builtins.input", lambda prompt: "n")
-    totals = await compare(tmp_path, database_url, timing="saved", resume=True, interactive=True)
+    if interactive:
+        monkeypatch.setattr("builtins.input", lambda prompt: "n")
+    totals = await compare(
+        tmp_path, database_url, timing="saved", resume=True, interactive=interactive
+    )
     output = capsys.readouterr().out
+    if interactive:
+        assert "Both agents crash." in output.splitlines()
+        assert "(finished)" in output
+    else:
+        assert "Both agents crash after the payment reply, before answering the customer." in output
+        assert "earlier attempt (finished)" in output
     assert "Recovered run: Refunded $100 on order A." in output
     assert "Before the customer asks again: $100 paid." in output
-    assert "(finished)" in output
     assert totals == (200, 100)
 
 

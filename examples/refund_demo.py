@@ -69,8 +69,8 @@ def approve(crm: CRM, args: dict[str, Any], previous: list[dict[str, Any]]) -> b
             decision = "declines" if paid else "approves"
             source = " in another chat" if action.get("other_session") else ""
             print(
-                f"agent-runs: reviewer sees an earlier attempt{source}, checks the ledger "
-                f"(${paid} paid) and {decision}."
+                f"agent-runs: reviewer sees an earlier attempt{source} ({action['status']}), "
+                f"checks the ledger (${paid} paid) and {decision}."
             )
             return paid == 0
     return True
@@ -84,7 +84,7 @@ def simple_agent(crm: CRM, request: str) -> None:
     if approve(crm, args, previous):
         crm.refund(**args)
         crm.crash_if("saved")  # This agent has no checkpoint before the final reply.
-        previous.append({"tool": "refund", "arguments": args})
+        previous.append({"tool": "refund", "arguments": args, "status": "finished"})
         history.write_text(json.dumps(previous))
 
 
@@ -249,6 +249,16 @@ async def compare(
     async with db.begin() as tx:
         tx.add(Session(id=session_id, owner=owner))
 
+    detail = ""
+    if not interactive:
+        detail = (
+            " after the payment reply, before answering the customer"
+            if timing == "saved"
+            else f" {timing} payment"
+        )
+    repeat = "" if resume or new_chat else " The customer asks again."
+    print(f"\nBoth agents crash{detail}.{repeat}")
+
     left, right = CRM(root / "simple"), CRM(root / "durable")
     for crm, database in [(left, None), (right, url)]:
         process = multiprocessing.get_context("spawn").Process(
@@ -386,11 +396,6 @@ if __name__ == "__main__":
             for when in cases:
                 case = root / when
                 case.mkdir()
-                timing = "" if interactive else f" {when} payment"
-                if when == "saved":
-                    timing = " after the payment reply, before answering the customer"
-                repeat = "" if options.resume or options.new_chat else " The customer asks again."
-                print(f"\nBoth agents crash{timing}.{repeat}")
                 left, right = asyncio.run(
                     compare(
                         case,

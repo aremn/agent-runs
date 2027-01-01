@@ -20,11 +20,11 @@ docker run --rm refund-demo
 Customer: "Please refund $100 on order A."
 
 Both agents crash after payment. The customer asks again.
-agent-runs: reviewer sees an earlier attempt, checks the ledger ($100 paid) and declines.
+agent-runs: reviewer sees an earlier attempt (started), checks the ledger ($100 paid) and declines.
 Total paid: simple agent $200 | agent-runs $100
 
 Both agents crash before payment. The customer asks again.
-agent-runs: reviewer sees an earlier attempt, checks the ledger ($0 paid) and approves.
+agent-runs: reviewer sees an earlier attempt (started), checks the ledger ($0 paid) and approves.
 Total paid: simple agent $100 | agent-runs $100
 ```
 
@@ -47,10 +47,10 @@ Other ways to pay twice. Add `--interactive` to any of them to decide yourself:
 | `--queued` | Two reviewers open the same refund before either approves it. | The first approval goes through. The second reviewer must look again, even though the ledger still shows $0. |
 
 Run `docker run --rm refund-demo --resume` to see why the timing matters. In the first two
-cases the worker has no payment receipt and asks the customer to check. In the third, the
-worker saved the receipt but crashed before answering the customer. Its replacement answers
-“Refunded $100 on order A.” The ledger shows $100 before the customer asks again. Only that
-new request needs another decision.
+cases the worker has no payment receipt (`started`) and asks the customer to check. In the third,
+the worker saved the receipt (`finished`) but crashed before answering the customer. Its replacement
+answers “Refunded $100 on order A.” The ledger shows $100 before the customer asks again. Only
+that new request needs another decision.
 
 Try `docker run --rm -it refund-demo --queued --interactive`. You are the second reviewer.
 Enter `y`. The other approval arrived first, so yours is blocked. Now you can see the pending
