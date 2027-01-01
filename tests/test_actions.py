@@ -549,26 +549,42 @@ async def test_an_action_is_not_repeated_after_a_worker_dies(
     assert (await client.get(f"/v1/runs/{run_id}")).json()["status"] == "succeeded"
 
 
-async def test_an_action_is_not_repeated_if_only_its_result_was_lost(
-    client, db, queue, servers, crm, run_id, monkeypatch
+@pytest.mark.parametrize("committed", [False, True])
+async def test_recovery_preserves_the_refund_result_once_finished(
+    client, db, queue, servers, crm, run_id, monkeypatch, committed
 ):
     await Worker(db, queue, ScriptedModel(REFUND), 30, servers).run_once()
     await decide(client, await only_action(client, run_id), True)
 
-    async def lose_the_lease(*_, **__):
-        raise LeaseLost
+    begin = db.begin
+
+    @asynccontextmanager
+    async def interrupt_after_refund():
+        # Stop just before or after the first commit following the payment.
+        async with begin() as tx:
+            yield tx
+            if crm.refunds and not committed:
+                raise LeaseLost
+        if crm.refunds:
+            raise LeaseLost
 
     with monkeypatch.context() as patch:
-        patch.setattr(queue, "save", lose_the_lease)
+        patch.setattr(db, "begin", interrupt_after_refund)
         await Worker(db, queue, ScriptedModel(), 30, servers).run_once()
-    assert (await only_action(client, run_id))["status"] == "finished"
+    action = await only_action(client, run_id)
+    assert action["status"] == ("finished" if committed else "started")
+    assert (await client.get(f"/v1/runs/{run_id}")).json()["status"] == "running"
     async with db.begin() as tx:
         await tx.execute(update(Run).values(lease_until=Run.created_at))
 
-    model = ScriptedModel(say("Please check the refund"))
-    await Worker(db, queue, model, 30, servers).run_once()
+    model = ScriptedModel(say("Done"))
+    assert await Worker(db, queue, model, 30, servers).run_once()
+    assert (await client.get(f"/v1/runs/{run_id}")).json()["status"] == "succeeded"
     assert crm.refunds == ["A-1"]
-    assert "may have been executed" in tool_result(model)["error"]
+    if committed:
+        assert tool_result(model) == {"content": {"result": "refunded"}}
+    else:
+        assert "may have been executed" in tool_result(model)["error"]
 
 
 async def test_calls_of_one_reply_did_not_see_each_other(client, db, queue, servers, run_id):

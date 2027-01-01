@@ -88,11 +88,13 @@ async def run_agent(
     while True:
         if call := _next_call(messages):
             seen = _calls_before_last_reply([*history, *messages])
-            result = await _execute(tools, queue, claim, len(messages), call["function"], seen)
+            result, finished_step = await _execute(
+                tools, queue, claim, len(messages), call["function"], seen
+            )
             # Escaped as \uXXXX, Russian text costs the model several times more tokens.
             content = json.dumps(result, ensure_ascii=False)
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": content})
-            await queue.save(claim, messages)
+            await queue.save(claim, messages, finished_step=finished_step)
             continue
 
         prompt = [{"role": "system", "content": instructions}, *history, *messages]
@@ -133,26 +135,27 @@ async def _execute(
     step: int,
     function: dict[str, str],
     seen: list[dict[str, str]],
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], int | None]:
+    """Return the tool result and the action step to finish with it, if any."""
     name, arguments = function["name"], function["arguments"]
     if error := tools.error_in(name, arguments):
         # The server may have dropped the tool after another worker had started the action.
-        return UNKNOWN if await queue.was_started(claim, step) else {"error": error}
+        result = UNKNOWN if await queue.was_started(claim, step) else {"error": error}
+        return result, None
     with start_span(f"execute_tool {name}") as span:
         span.set_attribute("gen_ai.operation.name", "execute_tool")
         span.set_attribute("gen_ai.tool.name", name)
         if not tools.needs_approval(name):
-            return await tools.call(name, arguments)
+            return await tools.call(name, arguments), None
 
         status = await queue.start_action(claim, step, name, json.loads(arguments), seen)
         if status == ActionStatus.DECLINED:
-            return DECLINED
+            return DECLINED, None
         if status != ActionStatus.APPROVED:  # another worker started it and never saved a result
-            return UNKNOWN
+            return UNKNOWN, None
         try:
             result = await tools.call(name, arguments)
         except Exception:
             logger.exception("Run %s lost the result of %s", claim.run_id, name)
-            return UNKNOWN
-        await queue.finish_action(claim, step)
-        return result
+            return UNKNOWN, None
+        return result, step

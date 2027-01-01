@@ -164,12 +164,21 @@ class RunQueue:
             run.lease_until = func.now() + self._lease
 
     async def save(
-        self, claim: Claim, messages: list[dict[str, Any]], calls: Sequence[dict[str, str]] = ()
+        self,
+        claim: Claim,
+        messages: list[dict[str, Any]],
+        calls: Sequence[dict[str, str]] = (),
+        *,
+        finished_step: int | None = None,
     ) -> None:
         """Save the conversation so far, and announce the tool calls the model asked for."""
         async with self._db.begin() as tx:
             run = await _owned(tx, claim)
             run.messages = list(messages)
+            # A replacement worker must see the reply as soon as the action says finished.
+            if finished_step is not None:
+                action = (await tx.scalars(_action(claim, finished_step))).one()
+                action.status = ActionStatus.FINISHED
             for call in calls:
                 data = {"name": call["name"], "arguments": call["arguments"]}
                 tx.add(Event(run_id=run.id, type="tool_call", data=data))
@@ -218,12 +227,6 @@ class RunQueue:
         async with self._db() as tx:
             action = await tx.scalar(_action(claim, step))
         return action is not None and action.status in (ActionStatus.STARTED, ActionStatus.FINISHED)
-
-    async def finish_action(self, claim: Claim, step: int) -> None:
-        async with self._db.begin() as tx:
-            await _owned(tx, claim)
-            action = (await tx.scalars(_action(claim, step))).one()
-            action.status = ActionStatus.FINISHED
 
     async def succeed(self, claim: Claim, output: str, messages: list[dict[str, Any]]) -> None:
         """Save the answer and the conversation together, or neither."""

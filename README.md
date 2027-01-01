@@ -93,7 +93,7 @@ flowchart LR
 | The client retries a request | The same `Idempotency-Key` returns the original run. |
 | Two runs start in one session | A partial unique index allows one active run. The second gets 409. |
 | A worker dies | Its lease expires and another worker continues from the last saved step, up to `MAX_ATTEMPTS`. |
-| A worker dies during a refund | The call is not repeated. The model is told that the outcome is unknown. |
+| A worker dies during a refund | The next worker uses the saved reply or tells the model the outcome is unknown. It never repeats the call. |
 | The agent wants to change something | The run waits without a worker until its owner approves or declines. |
 | A slow worker returns after losing its lease | Its attempt number is stale, so its writes are rejected. |
 | A run fails halfway | The session gets the answer and all messages in one transaction, or nothing. |
@@ -259,8 +259,10 @@ fields. If the model sends `"20"` or adds a currency field, it gets an error and
 the call. The reviewer then sees the earlier €20 payment from the other chat. Other tools
 can allow extra fields, so two valid calls can still describe the same payment differently.
 
-An approved action is marked as started before the call. If the worker is killed after that, the
-next one sees the mark and cannot know whether the refund happened, so it does not try again. In a
+An approved action is marked as started before the call. The worker saves the tool's reply and
+marks the action as finished in one transaction. Kill the worker before that transaction commits
+and the next worker reports an unknown outcome. Kill it just afterwards and the next worker
+passes the saved reply to the model. Neither case sends the payment again. In a
 live check with `gemini-3.5-flash` the worker was killed right after the refund. The demo CRM
 recorded one refund, and the agent looked the order up and reported the correct balance.
 
