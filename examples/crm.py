@@ -1,9 +1,23 @@
 """A small MCP server to try approvals with. Orders live in memory."""
 
 import os
+from typing import Any
 
 from mcp.server import MCPServer
-from pydantic import BaseModel
+from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import CallToolResult, InputRequiredResult
+from pydantic import BaseModel, StrictInt
+
+
+class CrmServer(MCPServer):
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any], context: Context | None = None
+    ) -> CallToolResult | InputRequiredResult:
+        # History compares the original arguments. MCP would silently drop extra fields.
+        if name == "refund_order" and arguments.keys() - {"order_id", "amount_eur"}:
+            raise ToolError("A refund accepts only order_id and amount_eur")
+        return await super().call_tool(name, arguments, context)
 
 
 class Order(BaseModel):
@@ -20,7 +34,7 @@ ORDERS = {
         Order(id="A-1002", customer="Omar Haddad", amount_eur=45),
     )
 }
-server = MCPServer("crm")
+server = CrmServer("crm")
 
 
 @server.tool()
@@ -30,8 +44,8 @@ def find_order(order_id: str) -> Order:
 
 
 @server.tool()
-def refund_order(order_id: str, amount_eur: int) -> Order:
-    """Send money back for an order."""
+def refund_order(order_id: str, amount_eur: StrictInt) -> Order:
+    """Send money back for an order. Supply only order_id and an integer amount_eur."""
     order = ORDERS[order_id]
     if not 0 < amount_eur <= order.amount_eur - order.refunded_eur:
         raise ValueError("The amount is larger than what is left of the order")

@@ -4,6 +4,7 @@ import asyncio
 import json
 import socket
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import pytest
 import uvicorn
@@ -31,8 +32,7 @@ class Crm:
         self.hang = asyncio.Event()
         self.hang.set()
 
-    @asynccontextmanager
-    async def serve(self):
+    def server(self) -> MCPServer:
         server = MCPServer("crm")
 
         @server.tool()
@@ -50,16 +50,22 @@ class Crm:
             await self.hang.wait()
             return "refunded"
 
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
-        config = uvicorn.Config(server.streamable_http_app(), port=port, log_level="error")
-        http = uvicorn.Server(config)
-        task = asyncio.create_task(http.serve())
+        return server
+
+
+@asynccontextmanager
+async def serve(server: MCPServer):
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    config = uvicorn.Config(server.streamable_http_app(), port=port, log_level="error")
+    http = uvicorn.Server(config)
+    task = asyncio.create_task(http.serve())
+    try:
         while not http.started:  # noqa: ASYNC110 - uvicorn has no event for it
             await asyncio.sleep(0.01)
         yield McpServer(url=f"http://127.0.0.1:{port}/mcp", read_only={"find_order"})
-        self.hang.set()
+    finally:
         http.should_exit = True
         await task
 
@@ -71,8 +77,11 @@ def crm():
 
 @pytest.fixture
 async def servers(crm):
-    async with crm.serve() as server:
-        yield {"crm": server}
+    async with serve(crm.server()) as server:
+        try:
+            yield {"crm": server}
+        finally:
+            crm.hang.set()
 
 
 @pytest.fixture
@@ -97,6 +106,41 @@ async def decide(client, action, approved, **kwargs):
 
 def tool_result(model, request=-1):
     return json.loads(model.requests[request][-1]["content"])
+
+
+async def test_demo_crm_rejects_refund_variants_that_miss_the_history(
+    client, db, queue, monkeypatch
+):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1]))
+    from examples.crm import ORDERS, server
+
+    order = ORDERS["A-1001"].model_copy()
+    monkeypatch.setitem(ORDERS, order.id, order)
+    async with serve(server) as remote:
+        for args, expected_error in (
+            ({"amount_eur": 20}, None),
+            ({"amount_eur": "20"}, "amount_eur"),
+            ({"amount_eur": 20, "currency": "EUR"}, "only order_id and amount_eur"),
+        ):
+            chat = (await client.post("/v1/sessions")).json()["id"]
+            run = await client.post(
+                f"/v1/sessions/{chat}/runs",
+                json={"input": "Refund 20 EUR of order A-1001."},
+                headers={"Idempotency-Key": "refund"},
+            )
+            refund = call("crm__refund_order", json.dumps({"order_id": order.id, **args}))
+            model = ScriptedModel(refund, say("Done"))
+            worker = Worker(db, queue, model, 30, {"crm": remote})
+            await worker.run_once()
+            action = await only_action(client, run.json()["id"])
+            assert action["previous_actions"] == []
+            assert (await decide(client, action, True)).status_code == 200
+            await worker.run_once()
+            assert order.refunded_eur == 20
+            if expected_error:
+                assert expected_error in tool_result(model)["error"]
+            else:
+                assert tool_result(model)["content"]["refunded_eur"] == 20
 
 
 @pytest.mark.parametrize("pause", ["crash", "approval"])

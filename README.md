@@ -253,6 +253,10 @@ HTTP 409 with the current list in `detail.previous_actions` and leaves the actio
 Show that list to the reviewer before asking again. Never retry approval automatically.
 To decline, send `{"approved": false}` regardless of history.
 
+The demo CRM accepts only `order_id` and an integer `amount_eur`. It rejects a quoted amount
+like `"20"` or extra fields even after approval. Otherwise two chats could show different
+arguments for the same payment and both send €20 without a warning.
+
 An approved action is marked as started before the call. If the worker is killed after that, the
 next one sees the mark and cannot know whether the refund happened, so it does not try again. In a
 live check with `gemini-3.5-flash` the worker was killed right after the refund. The demo CRM
