@@ -44,7 +44,11 @@ Other ways to pay twice. Add `--interactive` to any of them to decide yourself:
 | --- | --- | --- |
 | `--new-chat` | The customer asks again in a new chat. | The attempt from the other chat. |
 | `--resume` | Another worker picks up the interrupted run first. It does not repeat the payment, because it cannot know whether the money left. | The interrupted attempt, when the customer asks again. |
-| `--queued` | Two chats ask for the same refund, and nothing is paid yet. | The refund approved in the other chat, although the ledger still shows $0. |
+| `--queued` | Two reviewers open the same refund before either approves it. | The first approval goes through. The second reviewer must look again, even though the ledger still shows $0. |
+
+Try `docker run --rm -it refund-demo --queued --interactive`. You are the second reviewer.
+Enter `y`. The other approval arrived first, so yours is blocked. Now you can see the pending
+payment. Enter `n` to pay $100 in total, or `y` again to see both payments go through.
 
 **agent-runs warns, a person decides.** It does not block a second payment: two equal partial
 refunds on one order can both be right, and a reviewer can still approve a duplicate. To rule it

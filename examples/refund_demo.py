@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from agent_runs.agent import UNKNOWN, run_agent
 from agent_runs.db import Action, Base, Database, Event, Run, RunStatus, Session
-from agent_runs.queue import ApprovalNeeded, RunQueue, approval_history, decide
+from agent_runs.queue import ApprovalNeeded, RunQueue, StaleReview, decide
 from agent_runs.tools import Tools
 
 REQUEST = "Please refund $100 on order A."
@@ -185,21 +185,27 @@ async def queued_refund(root: Path, url: str, *, interactive: bool) -> int:
         one = await request_refund(db, queue, crm, first)
         two = await request_refund(db, queue, crm, second)
         print(f"Chat 2 when opened: {len(two.data['previous_actions'])} earlier attempts.")
-        await record_decision(db, one.data, True)
-        async with db() as tx:
-            action = await tx.get_one(Action, UUID(two.data["action_id"]))
-            history = await approval_history(tx, second, action)
-        queued = any(item["status"] == "approved" for item in history)
-        if queued:
-            print("Chat 2 after refresh: chat 1 is approved and can still send $100.")
-        data = {**two.data, "previous_actions": history}
         if interactive:
-            approved = review(crm, data)
+            approved = review(crm, two.data)
         else:
             print(f"Payment ledger: ${crm.paid()} paid on order A.")
-            approved = not queued
-            print("Reviewer approves chat 2." if approved else "Reviewer declines chat 2.")
-        await record_decision(db, data, approved)
+            print("The reviewer in chat 2 clicks approve.")
+            approved = True
+
+        # Chat 1 wins the race while chat 2's decision is in flight.
+        await record_decision(db, one.data, True)
+        print("The approval from chat 1 arrives first.")
+        try:
+            await record_decision(db, two.data, approved)
+        except StaleReview as conflict:
+            data = {**two.data, "previous_actions": conflict.previous_actions}
+            print("Chat 2 approval blocked. Chat 1 can now send $100. Review again.")
+            if interactive:
+                approved = review(crm, data)
+            else:
+                print("The reviewer declines the second refund.")
+                approved = False
+            await record_decision(db, data, approved)
         await finish_refund(db, queue, crm, one.run_id)
         await finish_refund(db, queue, crm, two.run_id)
         return crm.paid()

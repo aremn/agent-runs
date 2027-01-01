@@ -82,17 +82,24 @@ async def test_same_order_in_new_chat(
 
 
 @pytest.mark.usefixtures("db")
-@pytest.mark.parametrize(("answer", "total"), [(None, 100), ("n", 100), ("y", 200)])
-async def test_queued_payment_before_second_decision(
-    database_url: str, tmp_path: Path, monkeypatch, capsys, answer, total
+@pytest.mark.parametrize(("answers", "total"), [("", 100), ("n", 100), ("yn", 100), ("yy", 200)])
+async def test_queued_refund_requires_a_fresh_review(
+    database_url: str, tmp_path: Path, monkeypatch, capsys, answers, total
 ):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1]))
     from examples.refund_demo import queued_refund
 
-    monkeypatch.setattr("builtins.input", lambda prompt: answer)
-    paid = await queued_refund(tmp_path, database_url, interactive=answer is not None)
+    replies = iter(answers)
+    monkeypatch.setattr("builtins.input", lambda prompt: next(replies))
+    paid = await queued_refund(tmp_path, database_url, interactive=bool(answers))
+    assert not list(replies)
     output = capsys.readouterr().out
     assert "Chat 2 when opened: 0 earlier attempts" in output
-    assert "Chat 2 after refresh: chat 1 is approved" in output
     assert "Payment ledger: $0 paid" in output
+    assert ("Chat 2 approval blocked" in output) == (answers != "n")
+    if answers.startswith("y"):
+        before, after = output.split("Chat 2 approval blocked")
+        assert "Earlier attempt" not in before
+        assert "Earlier attempt in another chat" in after and "(approved)" in after
+        assert "Payment ledger: $0 paid" in after
     assert paid == total
