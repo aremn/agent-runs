@@ -69,7 +69,7 @@ class ActionOut(BaseModel):
     status: ActionStatus
     previous_actions: list[dict[str, Any]] | None = Field(
         default=None,
-        description="Earlier calls in this session plus one entry per matching status for the "
+        description="Earlier calls in this session plus one entry per matching action for the "
         "same tool and arguments in this owner's other sessions (other_session=true). "
         "Refreshed while waiting, "
         "then recorded at decision time. Approved means awaiting execution. Started means "
@@ -79,6 +79,9 @@ class ActionOut(BaseModel):
 
 class Decision(BaseModel):
     approved: bool
+    previous_actions: list[dict[str, Any]] = Field(
+        default_factory=list, description="History shown to the reviewer. Ignored on decline."
+    )
 
 
 @asynccontextmanager
@@ -273,7 +276,9 @@ async def decide_action(action_id: UUID, body: Decision, db: Db, owner: Owner) -
         if action is None:
             raise HTTPException(404, "Action not found")
         try:
-            await queue.decide(tx, action, body.approved)
+            await queue.decide(tx, action, body.approved, body.previous_actions)
+        except queue.StaleReview as exc:
+            raise HTTPException(409, {"previous_actions": exc.previous_actions}) from None
         except queue.NotWaiting:
             raise HTTPException(409, "This action is not waiting for a decision") from None
         result = ActionOut.model_validate(action)

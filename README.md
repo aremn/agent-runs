@@ -241,8 +241,13 @@ curl -X POST localhost:8000/v1/actions/ACTION_ID/decision -H "$AUTH" \
 
 While an action waits, each `GET` of the actions refreshes `previous_actions`. A match from another
 chat of the same owner has `other_session: true`. Its status is `approved` when that payment is
-still queued, so the ledger can show $0 and the money can still go out. Two reviewers who approve
-at the same moment can still miss each other.
+still queued, so the ledger can show $0 and the money can still go out.
+
+The command above assumes an empty history. Otherwise, include the exact `previous_actions`
+array you reviewed alongside `"approved": true`. If the history changed, the server returns
+HTTP 409 with the current list in `detail.previous_actions` and leaves the action waiting.
+Show that list to the reviewer before asking again. Never retry approval automatically.
+To decline, send `{"approved": false}` regardless of history.
 
 An approved action is marked as started before the call. If the worker is killed after that, the
 next one sees the mark and cannot know whether the refund happened, so it does not try again. In a
@@ -358,11 +363,13 @@ for a refund the user wants.
   approval (`previous_actions` in `/v1/runs/{id}/actions` and `approval_needed`) still see
   earlier calls in this session. Only the reviewer also sees matches from this owner's
   other sessions with the same tool and identical JSON arguments (`other_session: true`).
-  Each status appears once across those sessions, so entries cannot be used to count payments.
-  This includes started and finished calls, plus approvals
-  still awaiting execution in a queued or running job. Concurrent
-  requests can miss each other. `started` means the outcome is unknown. `finished` means the tool replied,
-  possibly with an error. Approving a repeat can move money twice.
+  Each cross-session match has its own `action_id`. The list includes started and finished
+  calls and approvals awaiting execution in a queued or running job.
+- **Matching approvals are serialized in PostgreSQL.** If two reviewers approve from the
+  same empty history, only one succeeds. Different arguments can describe the same payment
+  and escape this check. A reviewer can still approve a repeat after seeing the updated list.
+  Check the ledger too. `started` means the outcome is unknown. `finished` means the tool
+  replied, possibly with an error.
 - **A waiting run waits forever** and holds its session. Decline or cancel it to continue.
 - **A rollout draws a version for every run**, so one conversation can get answers from both. Users
   who cancel bad answers hide them from the checks. Promoting a version is left to a person.

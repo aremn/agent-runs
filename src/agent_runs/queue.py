@@ -39,6 +39,11 @@ class ApprovalNeeded(LeaseLost):
     """The run was put aside until a person decides."""
 
 
+class StaleReview(Exception):
+    def __init__(self, previous_actions: list[dict[str, Any]]) -> None:
+        self.previous_actions = previous_actions
+
+
 class NotWaiting(Exception):
     """The action was already decided, or its run was cancelled."""
 
@@ -77,9 +82,8 @@ async def approval_history(
 ) -> list[dict[str, Any]]:
     previous = await _previous_actions(tx, session_id)
     owner = select(Session.owner).where(Session.id == session_id).scalar_subquery()
-    matches = await tx.scalars(
-        select(Action.status)
-        .distinct()
+    matches = await tx.execute(
+        select(Action.id, Action.status)
         .join(Run)
         .join(Session)
         .where(
@@ -95,11 +99,17 @@ async def approval_history(
                 ),
             ),
         )
-        .order_by(Action.status)
+        .order_by(Action.created_at, Action.id)
     )
-    for status in matches:
+    for action_id, status in matches:
         previous.append(
-            dict(tool=action.tool, arguments=action.arguments, status=status, other_session=True)
+            dict(
+                action_id=str(action_id),
+                tool=action.tool,
+                arguments=action.arguments,
+                status=status,
+                other_session=True,
+            )
         )
     return previous
 
@@ -234,18 +244,37 @@ async def cancel(tx: AsyncSession, run_id: UUID) -> Run:
     return run
 
 
-async def decide(tx: AsyncSession, action: Action, approved: bool) -> None:
+async def decide(
+    tx: AsyncSession, action: Action, approved: bool, previous_actions: list[dict[str, Any]]
+) -> None:
     """Record a person's decision and put the run back in the queue."""
     run = await tx.get_one(Run, action.run_id, with_for_update=True, populate_existing=True)
     await tx.refresh(action)
     if run.status != RunStatus.WAITING or action.status != ActionStatus.WAITING:
         raise NotWaiting
+    if approved:
+        # Use PostgreSQL's JSONB equality semantics. Read history in a separate statement
+        # after the lock so it sees the preceding reviewer's commit at READ COMMITTED.
+        await tx.execute(
+            select(
+                func.pg_advisory_xact_lock(
+                    func.hashtext(Session.owner + Action.tool), func.jsonb_hash(Action.arguments)
+                )
+            )
+            .select_from(Action)
+            .join(Run)
+            .join(Session)
+            .where(Action.id == action.id)
+        )
+    history = await approval_history(tx, run.session_id, action)
+    if approved and history != previous_actions:
+        raise StaleReview(history)
     action.status = ActionStatus.APPROVED if approved else ActionStatus.DECLINED
     action.decided_at = func.now()
     run.status = RunStatus.QUEUED
     data = {
         "action_id": str(action.id),
-        "previous_actions": await approval_history(tx, run.session_id, action),
+        "previous_actions": history,
     }
     tx.add(Event(run_id=run.id, type=action.status, data=data))
 

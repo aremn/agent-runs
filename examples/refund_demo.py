@@ -139,10 +139,10 @@ async def request_refund(db: Database, queue: RunQueue, crm: CRM, session_id: UU
             ).one()
 
 
-async def record_decision(db: Database, event: Event, approved: bool) -> None:
+async def record_decision(db: Database, data: dict[str, Any], approved: bool) -> None:
     async with db.begin() as tx:
-        action = await tx.get_one(Action, UUID(event.data["action_id"]))
-        await decide(tx, action, approved)
+        action = await tx.get_one(Action, UUID(data["action_id"]))
+        await decide(tx, action, approved, data["previous_actions"])
 
 
 async def finish_refund(db: Database, queue: RunQueue, crm: CRM, run_id: UUID) -> None:
@@ -165,7 +165,7 @@ async def durable_agent(crm: CRM, url: str, session_id: UUID, *, interactive: bo
             if interactive
             else approve(crm, data["arguments"], data["previous_actions"])
         )
-        await record_decision(db, event, approved)
+        await record_decision(db, data, approved)
         await finish_refund(db, queue, crm, event.run_id)
     finally:
         await engine.dispose()
@@ -185,20 +185,21 @@ async def queued_refund(root: Path, url: str, *, interactive: bool) -> int:
         one = await request_refund(db, queue, crm, first)
         two = await request_refund(db, queue, crm, second)
         print(f"Chat 2 when opened: {len(two.data['previous_actions'])} earlier attempts.")
-        await record_decision(db, one, True)
+        await record_decision(db, one.data, True)
         async with db() as tx:
             action = await tx.get_one(Action, UUID(two.data["action_id"]))
             history = await approval_history(tx, second, action)
         queued = any(item["status"] == "approved" for item in history)
         if queued:
             print("Chat 2 after refresh: chat 1 is approved and can still send $100.")
+        data = {**two.data, "previous_actions": history}
         if interactive:
-            approved = review(crm, {**two.data, "previous_actions": history})
+            approved = review(crm, data)
         else:
             print(f"Payment ledger: ${crm.paid()} paid on order A.")
             approved = not queued
             print("Reviewer approves chat 2." if approved else "Reviewer declines chat 2.")
-        await record_decision(db, two, approved)
+        await record_decision(db, data, approved)
         await finish_refund(db, queue, crm, one.run_id)
         await finish_refund(db, queue, crm, two.run_id)
         return crm.paid()

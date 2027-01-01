@@ -89,7 +89,10 @@ async def only_action(client, run_id):
 
 async def decide(client, action, approved, **kwargs):
     url = f"/v1/actions/{action['id']}/decision"
-    return await client.post(url, json={"approved": approved}, **kwargs)
+    body = {"approved": approved}
+    if action["previous_actions"]:
+        body["previous_actions"] = action["previous_actions"]
+    return await client.post(url, json=body, **kwargs)
 
 
 def tool_result(model, request=-1):
@@ -222,7 +225,8 @@ async def test_other_chat_match_is_only_shown_to_its_reviewer(
 ):
     worker = Worker(db, queue, ScriptedModel(REFUND, say("Done")), 30, servers)
     await worker.run_once()
-    await decide(client, await only_action(client, run_id), True)
+    first = await only_action(client, run_id)
+    await decide(client, first, True)
     await worker.run_once()
 
     if case == "other_owner":
@@ -241,6 +245,7 @@ async def test_other_chat_match_is_only_shown_to_its_reviewer(
         "arguments": {"order": "A-1"},
         "status": "finished",
         "other_session": True,
+        "action_id": first["id"],
     }
     assert action["previous_actions"] == ([expected] if case == "match" else [])
 
@@ -258,7 +263,8 @@ async def test_pending_refund_tracks_matching_approval_in_another_chat(
     await worker.run_once()
     await worker.run_once()
     assert (await only_action(client, retry_id))["previous_actions"] == []
-    await decide(client, await only_action(client, run_id), True)
+    first = await only_action(client, run_id)
+    await decide(client, first, True)
     if state == "finished":
         await worker.run_once()
     elif state == "cancelled":
@@ -276,11 +282,71 @@ async def test_pending_refund_tracks_matching_approval_in_another_chat(
             "arguments": {"order": "A-1"},
             "status": state,
             "other_session": True,
+            "action_id": first["id"],
         }
     ]
     assert previous == ([] if state == "cancelled" else expected)
     assert decision.json()["previous_actions"] == previous
     assert (await only_action(client, retry_id))["previous_actions"] == previous
+
+
+@pytest.fixture
+async def two_reviews(client, db, queue, servers, run_id):
+    chat = (await client.post("/v1/sessions")).json()["id"]
+    retry = await client.post(
+        f"/v1/sessions/{chat}/runs", json={"input": "Refund"}, headers={"Idempotency-Key": "k"}
+    )
+    worker = Worker(db, queue, ScriptedModel(REFUND, REFUND, say("Paid"), say("Paid")), 30, servers)
+    await worker.run_once()
+    await worker.run_once()
+    return await only_action(client, run_id), await only_action(client, retry.json()["id"]), worker
+
+
+async def test_stale_approval_requires_review_again(client, two_reviews, crm):
+    first, second, worker = two_reviews
+    assert (await decide(client, first, True)).status_code == 200
+    for status in ("approved", "finished"):
+        conflict = await decide(client, second, True)
+        assert conflict.status_code == 409
+        second = await only_action(client, second["run_id"])
+        assert second["status"] == "waiting"
+        assert conflict.json()["detail"]["previous_actions"] == second["previous_actions"]
+        assert second["previous_actions"][0]["status"] == status
+        if status == "approved":
+            await worker.run_once()
+    assert (await decide(client, second, True)).status_code == 200
+    await worker.run_once()
+    assert crm.refunds == ["A-1", "A-1"]
+
+
+async def test_concurrent_approvals_require_one_new_review(client, two_reviews, crm):
+    first, second, worker = two_reviews
+    actions = [first, second]
+    replies = await asyncio.gather(*(decide(client, action, True) for action in actions))
+    codes = [reply.status_code for reply in replies]
+    assert sorted(codes) == [200, 409]
+    stale = actions[codes.index(409)]
+    assert (await decide(client, stale, False)).status_code == 200
+    await worker.run_once()
+    await worker.run_once()
+    assert crm.refunds == ["A-1"]
+
+
+async def test_another_queued_match_invalidates_review(client, two_reviews, db, queue, servers):
+    first, second, _ = two_reviews
+    chat = (await client.post("/v1/sessions")).json()["id"]
+    run = await client.post(
+        f"/v1/sessions/{chat}/runs", json={"input": "Refund"}, headers={"Idempotency-Key": "k"}
+    )
+    await Worker(db, queue, ScriptedModel(REFUND), 30, servers).run_once()
+    assert (await decide(client, first, True)).status_code == 200
+    third = await only_action(client, run.json()["id"])
+    second = await only_action(client, second["run_id"])
+    assert (await decide(client, second, True)).status_code == 200
+    conflict = await decide(client, third, True)
+    assert conflict.status_code == 409
+    history = conflict.json()["detail"]["previous_actions"]
+    assert {entry["action_id"] for entry in history} == {first["id"], second["id"]}
 
 
 async def test_newer_completed_refund_does_not_hide_queued_payment(
